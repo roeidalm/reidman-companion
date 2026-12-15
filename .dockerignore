@@ -1,0 +1,11 @@
+**
+!app/
+!app/*.py
+!ui/
+!ui/*.html
+!ui/*.css
+!ui/*.js
+!requirements.lock
+!requirements-test.lock
+!tests/
+!tests/*.py
