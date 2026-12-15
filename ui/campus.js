@@ -13,7 +13,7 @@ const sprig = `<svg viewBox="0 0 200 245" class="sprig" aria-hidden="true">
 <path d="M40 202L29 78M75 147L86 30M45 201L184 170M79 142L191 92" opacity=".6"/></g>
 <g fill="#e6b869"><circle cx="123" cy="189" r="5"/><circle cx="141" cy="195" r="4"/><circle cx="134" cy="175" r="6"/></g></svg>`;
 const kinds = { lesson: "שיעור", exam: "מבחן", deadline: "הגשה" };
-const sources = { manual: "ידני", demo: "הדגמה", app: "אפליקציה", portal: "פורטל", moodle: "Moodle" };
+const sources = { manual: "ידני", demo: "הדגמה", app: "אפליקציה", portal: "פורטל", moodle: "Moodle", registration: "מערכת ההרשמה", notice: "הודעת המכללה" };
 const esc = (value) =>
   String(value)
     .replaceAll("&", "&amp;")
@@ -35,6 +35,21 @@ const dateLabel = (d) => fmt(d, { day: "numeric", month: "long", weekday: "long"
 const time = (s) => s.slice(11, 16);
 const nowEvents = () => state.events.filter((e) => e.status === "confirmed");
 const download = (e) => "/api/calendar.ics?event_id=" + e.id;
+function calendarAction(event) {
+  const link = state.calendar_links[event.id];
+  if (link === "linked") {
+    const path = event.start.slice(0, 10).replaceAll("-", "/");
+    return external("פתיחה ביומן Google", "https://calendar.google.com/calendar/u/0/r/day/" + path);
+  }
+  if (link) return "<small>ממתין לאימות ביומן Google</small>";
+  return `<a href="${download(event)}" download>ייצוא ליומן ↓</a>`;
+}
+function calendarNotice() {
+  const managed = nowEvents().filter((event) => state.calendar_links[event.id]);
+  if (!managed.length) return "הלוח כולל אירועים שהוספת או ייבאת.";
+  const linked = managed.filter((event) => state.calendar_links[event.id] === "linked").length;
+  return `${linked} מתוך ${managed.length} אירועים מנוהלים מקושרים ליומן Google. אירועים שסומנו כמתוכננים ממתינים לאימות מול המכללה.`;
+}
 let selected = today(),
   state = null,
   toastTimer,
@@ -111,7 +126,7 @@ function week() {
       .map((e) => `<i class="${e.kind}"></i>`)
       .join("")}</span></button>`;
   }).join("");
-  main.innerHTML = `<div class="between intro"><div><h1>לוח הלימודים שלי</h1><p>${state.demo ? "נתונים לדוגמה בלבד. יציאה תמחק את השינויים." : "הלוח כולל אירועים שהוספת או ייבאת. אין סנכרון חי."}</p></div>
+  main.innerHTML = `<div class="between intro"><div><h1>לוח הלימודים שלי</h1><p>${state.demo ? "נתונים לדוגמה בלבד. יציאה תמחק את השינויים." : calendarNotice()}</p></div>
  <div class="actions">${current.length ? '<a class="action secondary" href="/api/calendar.ics" download>↓ ייצוא ליומן</a>' : ""}
  <button data-action="add">＋ הוספת אירוע</button></div></div>
  <div class="layout"><section class="panel">
@@ -131,13 +146,13 @@ function week() {
      )
      .join("") || '<p class="empty">אין אירועים ביום הזה.</p>'
  }
- <small>הייצוא יוצר קובץ חד־פעמי של כל האירועים הפעילים.</small>
+ <small>הייצוא יוצר קובץ חד־פעמי של כל האירועים הפעילים. ייבוא שלו ליומן שכבר מקושר עלול ליצור כפילויות.</small>
  </section><aside class="stack">
  ${
    exam
      ? `<section class="focus">${sprig}<span class="tag">${exam.kind === "exam" ? "המבחן הקרוב" : "ההגשה הקרובה"}</span>
  <h2>${esc(exam.title)}</h2><p>${dateLabel(exam.start.slice(0, 10))} · ${time(exam.start)}</p>
- <p>${esc(exam.location)}</p><a href="${download(exam)}" download>הוספה ליומן ↓</a></section>`
+ <p>${esc(exam.location)}</p>${calendarAction(exam)}</section>`
      : ""
  }
  <section class="panel"><h2>גישה מהירה</h2><div class="list">
@@ -218,7 +233,7 @@ function kindsList() {
   return '<label>סוג האירוע<select name="kind"><option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
 }
 function connect() {
-  main.innerHTML = `<h1>חיבורים</h1><p>המערכת נפרדת מחשבון המכללה. אין כאן חיבור חי למקור חיצוני.</p>
+  main.innerHTML = `<h1>חיבורים</h1><p>${calendarNotice()} ההזדהות למכללה מתבצעת באתרים הרשמיים.</p>
  <div class="layout"><section class="panel stack"><h2>ייבוא קובץ יומן</h2>
  ${
    state.demo
@@ -295,7 +310,7 @@ async function handleButton(b) {
   if (d.event) {
     const e = state.events.find((e) => e.id === d.event);
     show(`<div class="stack"><h2>${esc(e.title)}</h2><p>${dateLabel(selected)} · <bdi>${time(e.start)} – ${time(e.end)}</bdi></p>
-   <p>${esc(e.location)} · מקור ${sources[e.source]}</p><a href="${download(e)}" download>ייצוא ליומן</a>
+   <p>${esc(e.location)} · מקור ${sources[e.source]}</p>${calendarAction(e)}
    <button data-cancel="${e.id}" class="secondary danger">הסרה מהלוח שלי בלבד</button></div>`);
     return;
   }

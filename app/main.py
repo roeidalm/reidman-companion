@@ -152,6 +152,10 @@ def logout(request: Request, response: Response, who=Depends(user), conn=Depends
 @app.get("/api/home")
 def home(who=Depends(user), conn=Depends(connection)):
     uid = who["id"]
+    managed = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_link'").fetchone():
+        for row in conn.execute("SELECT id,remote,pending FROM sync_link WHERE account=?", (uid,)):
+            managed[row["id"]] = "linked" if row["remote"] and not row["pending"] else "pending"
     drafts = conn.execute(
         "SELECT id,category,subject,body FROM draft WHERE account=? ORDER BY updated DESC", (uid,)
     )
@@ -163,6 +167,7 @@ def home(who=Depends(user), conn=Depends(connection)):
         "demo": bool(who["demo"]),
         "topics": TOPICS,
         "events": store.events(conn, uid),
+        "calendar_links": managed,
         "drafts": [dict(row) for row in drafts],
         "grants": [{"id": row["digest"][:24], "expires": row["expires"]} for row in grants],
     }
