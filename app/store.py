@@ -48,7 +48,7 @@ def digest(value):
 def db():
     root = Path(os.getenv("DATA_DIR", ".private"))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    conn = sqlite3.connect(root / "campus.sqlite3", timeout=5)
+    conn = sqlite3.connect(root / "campus.sqlite3", timeout=5, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")

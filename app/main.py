@@ -12,6 +12,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from . import ingest, store
 from .calendar import snapshot
+from .topics import TOPICS, valid_topic
 
 
 @asynccontextmanager
@@ -78,7 +79,7 @@ class Event(Payload):
 
 
 class Draft(Payload):
-    category: Literal["academic", "support", "documents", "other"]
+    category: str = Field(max_length=90)
     subject: str = Field(min_length=1, max_length=120)
     body: str = Field(min_length=1, max_length=3000)
 
@@ -160,6 +161,7 @@ def home(who=Depends(user), conn=Depends(connection)):
     )
     return {
         "demo": bool(who["demo"]),
+        "topics": TOPICS,
         "events": store.events(conn, uid),
         "drafts": [dict(row) for row in drafts],
         "grants": [{"id": row["digest"][:24], "expires": row["expires"]} for row in grants],
@@ -224,6 +226,8 @@ def export(event_id: str | None = None, who=Depends(user), conn=Depends(connecti
 
 @app.post("/api/drafts")
 def save(payload: Draft, draft_id: str | None = None, who=Depends(user), conn=Depends(connection)):
+    if not valid_topic(payload.category):
+        raise HTTPException(422)
     fields = (payload.category, payload.subject, payload.body, store.now(), who["id"])
     if draft_id is None:
         draft_id = store.new_id()
@@ -269,14 +273,17 @@ def schedule(request: Request, conn=Depends(connection)):
     if scheme.lower() != "bearer" or not raw:
         raise HTTPException(401)
     who = lookup(conn, raw, "schedule:read")
+    entries = store.events(conn, who["id"])
+    sources = {row["source"] for row in entries}
     return {
-        "source": "demo" if who["demo"] else "manual",
+        "source": "demo"
+        if who["demo"]
+        else next(iter(sources))
+        if len(sources) == 1
+        else ("mixed" if sources else "empty"),
         "live": False,
         "timezone": "Asia/Jerusalem",
-        "events": [
-            {key: r[key] for key in ("kind", "title", "start", "end", "status")}
-            for r in store.events(conn, who["id"])
-        ],
+        "events": [{key: r[key] for key in ("kind", "title", "start", "end", "status")} for r in entries],
     }
 
 

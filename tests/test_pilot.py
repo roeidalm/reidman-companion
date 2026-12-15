@@ -162,3 +162,36 @@ class Pilot(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertNotIn("forbidden", response.text)
         self.assertEqual(self.a.post("/api/events", json={**EVENT, "end": EVENT["start"]}).status_code, 422)
+
+    def test_categories_and_subtopics(self):
+        topics = self.a.get("/api/home").json()["topics"]
+        self.assertEqual(len(topics), 13)
+        self.assertEqual(sum(len(row[1]) for row in topics.values()), 51)
+        for choice in ("exam:מועד א׳", "support:Moodle", "shop"):
+            self.assertEqual(self.a.post("/api/drafts", json={**DRAFT, "category": choice}).status_code, 200)
+        self.assertEqual(
+            self.a.post("/api/drafts", json={**DRAFT, "category": "exam:Moodle"}).status_code, 422
+        )
+
+    def test_import_cancel_and_dont_erase_on_absence(self):
+        def commit(content):
+            args = {**UPLOAD, "content": content}
+            key = self.a.post("/api/import", json=args).json()["preview_key"]
+            self.assertEqual(self.a.post("/api/import", json={**args, "preview_key": key}).status_code, 200)
+
+        commit(ICAL)
+        commit("BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR")
+        self.assertEqual(len(self.a.get("/api/home").json()["events"]), 1)
+        commit(ICAL.replace("SUMMARY:", "STATUS:CANCELLED\nSUMMARY:"))
+        self.assertEqual(self.a.get("/api/home").json()["events"][0]["status"], "cancelled")
+
+    def test_january_and_point_deadline(self):
+        content = ICAL.replace("20310702", "20310102").replace("DTEND:20310102T070000Z\n", "")
+        preview = self.a.post("/api/import", json={**UPLOAD, "content": content}).json()
+        self.assertEqual(preview["changes"][0]["start"], "2031-01-02T08:00:00+02:00")
+        self.assertEqual(preview["changes"][0]["end"], preview["changes"][0]["start"])
+
+    def test_block_invalid_bodies(self):
+        self.assertEqual(self.a.post("/api/drafts", json={**DRAFT, "body": "a" * 530000}).status_code, 413)
+        self.assertEqual(self.a.post("/api/drafts", json=DRAFT, headers={"x-companion": ""}).status_code, 403)
+        self.assertIn("no-store", self.a.get("/api/home").headers["cache-control"])

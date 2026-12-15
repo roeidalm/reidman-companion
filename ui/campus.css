@@ -637,3 +637,13 @@ summary {
     font-size: 0.88rem;
   }
 }
+
+.grid + .panel {
+  margin-top: 24px;
+}
+.focus .sprig {
+  width: 40%;
+}
+.event .info {
+  min-width: 0;
+}

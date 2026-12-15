@@ -152,7 +152,10 @@ function draftPanel(id) {
   main.innerHTML = `<h1>פניות למכללה</h1><p>הטיוטה נשארת כאן. אפשר להעתיק את הנוסח ולהשלים את השליחה בטופס הרשמי.</p>
  <div class="layout"><form id="draft" data-id="${id || ""}" class="panel stack">
  <h2>${draft ? "עריכת טיוטה" : "פנייה חדשה"}</h2>
- <label>סוג הפנייה<select name="category"><option value="academic">לימודים</option><option value="support">תמיכה טכנית</option><option value="documents">אישורים</option><option value="other">אחר</option></select></label>
+ <label>תחום<select name="category">${Object.entries(state.topics)
+   .map(([key, [label]]) => `<option value="${esc(key)}">${esc(label)}</option>`)
+   .join("")}</select></label>
+ <label id="sub-label">סיבת הפנייה<select name="sub"></select></label>
  <label>נושא<input name="subject" required maxlength="120" value="${esc(draft?.subject || "")}"></label>
  <label>תוכן הפנייה<textarea name="body" required maxlength="3000" rows="5">${esc(draft?.body || "")}</textarea></label>
  <small>בגרסת הניסוי אין לכלול שמות, מספרי זהות או מידע אישי.</small>
@@ -162,32 +165,54 @@ function draftPanel(id) {
  ${external("פתיחת טופס הפניות של המכללה", help)}</form>
  <section class="panel"><div class="between"><h2>טיוטות</h2><button class="plain" data-action="new">＋ חדשה</button></div>
  <div class="list">${state.drafts.map((d) => `<button data-draft="${d.id}">${esc(d.subject)} <span>←</span></button>`).join("") || "אין עדיין טיוטות"}</div></section></div>`;
-  if (draft) $("#draft").elements.category.value = draft.category;
+  const { category, sub } = $("#draft").elements;
+  const [key, choice] = (draft?.category || "academic").split(":");
+  if (Object.hasOwn(state.topics, key)) category.value = key;
+  function refreshChoices() {
+    const choices = state.topics[category.value][1];
+    $("#sub-label").hidden = !choices.length;
+    sub.innerHTML =
+      '<option value="">בחירה בהמשך</option>' + choices.map((v) => `<option>${esc(v)}</option>`).join("");
+  }
+  refreshChoices();
+  if (choice) sub.value = choice;
+  category.onchange = refreshChoices;
 }
 function services() {
+  const student = "https://students.reidman.co.il/Portals/student/";
   const groups = [
     [
       "לימודים",
       '<a href="#week">מערכת ומבחנים <span>←</span></a>',
       external("קורסים ב־Moodle", moodle),
-      external("ציונים דרך הפורטל", portal),
+      external("מערכת בפורטל", student + "schedule"),
+      external("בחינות ומטלות", student + "exams"),
+      external("השיעורים שלי", student + "courses"),
+      external("ציונים", student + "grades"),
+      external("רישום לקורסים", student + "virtual-advisor-list"),
     ],
     [
       "שירות ומינהל",
       '<a href="#drafts">פנייה למכללה <span>←</span></a>',
       external("כניסה לפורטל הסטודנטים", portal),
       external("טופס שירות לסטודנטים", help),
+      external("מסמכים ואישורים", student + "ishurim"),
+      external("בקשות וערעורים", student + "forumappeal"),
+      external("הודעות", student + "messages"),
     ],
     [
       "קהילה",
       external("אתר המכללה", college),
       external("מועדון רידמן", college + "מועדון-רידמן-סטודנטים"),
       external("מידע על קליניקות", college + "קליניקות-המתמחים-של-רידמן"),
+      external("ערוץ וידאו", "https://www.youtube.com/user/reidmancollege"),
+      external("אינסטגרם", "https://www.instagram.com/reidmancollege/"),
+      external("פייסבוק", "https://www.facebook.com/reidman.college.israel"),
     ],
   ];
   main.innerHTML = `<h1>שירותי המכללה</h1><p>הקישורים נפתחים באתרים הרשמיים. ייתכן שתידרש שם כניסה נוספת.</p>
  <div class="grid">${groups.map(([name, ...links]) => `<section class="panel"><h2>${name}</h2><div class="list">${links.join("")}</div></section>`).join("")}</div>
- <section class="panel stack"><h2>עדיין דרך האפליקציה המקורית</h2><p>אישורים, בקשות, משובים, תשלומים, קרן שכר לימוד, הודעות, שאלות ותשובות, WhatsApp וערוצי המדיה של המכללה.</p></section>`;
+ <section class="panel stack"><h2>דרך מערכות המכללה</h2><p>לתשלומים, הצהרות ועדכון פרטים יש להיכנס לפורטל. משובים, קרן שכר לימוד, שאלות ותשובות ו־WhatsApp זמינים מתפריט האפליקציה. אם Moodle מבקש הזדהות אפשר לנסות להיכנס דרך ״השיעורים שלי״ בפורטל.</p></section>`;
 }
 function kindsList() {
   return '<label>סוג האירוע<select name="kind"><option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
@@ -293,7 +318,8 @@ async function handleButton(b) {
       break;
     case "copy": {
       const form = $("#draft").elements;
-      await navigator.clipboard.writeText(form.subject.value + "\n\n" + form.body.value);
+      const label = [state.topics[form.category.value][0], form.sub.value].filter(Boolean).join(" · ");
+      await navigator.clipboard.writeText(label + "\n" + form.subject.value + "\n\n" + form.body.value);
       notify("הנוסח הועתק. השליחה נעשית באתר המכללה.");
       break;
     }
@@ -355,6 +381,8 @@ document.addEventListener("submit", async (ev) => {
         break;
       }
       case "draft": {
+        if (values.sub) values.category += ":" + values.sub;
+        delete values.sub;
         const saved = await api("drafts" + (form.dataset.id ? "?draft_id=" + form.dataset.id : ""), values);
         state = await api("home");
         draftPanel(saved.id);
