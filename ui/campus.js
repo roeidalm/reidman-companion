@@ -1,0 +1,411 @@
+"use strict";
+const $ = (sel) => document.querySelector(sel);
+const main = $("#main"),
+  modal = $("#modal"),
+  dialog = $("dialog");
+const portal = "https://students.reidman.co.il/Portals/student/login";
+const college = "https://www.reidman.co.il/";
+const help = "https://land.reidman.co.il/service-ticket/?source=12";
+const moodle = "https://moodle.reidman.co.il/";
+const sprig = `<svg viewBox="0 0 200 245" class="sprig" aria-hidden="true">
+<g fill="none" stroke="#a2d9bf" stroke-width="2">
+<path d="M12 252Q84 113 168 10M40 204Q2 132 29 78Q61 131 40 204ZM75 147Q52 69 86 29Q112 78 75 147ZM111 92Q105 35 166 11Q159 64 111 92ZM45 201Q107 133 184 170Q144 218 45 201ZM79 142Q142 72 191 92Q165 142 79 142Z"/>
+<path d="M40 202L29 78M75 147L86 30M45 201L184 170M79 142L191 92" opacity=".6"/></g>
+<g fill="#e6b869"><circle cx="123" cy="189" r="5"/><circle cx="141" cy="195" r="4"/><circle cx="134" cy="175" r="6"/></g></svg>`;
+const kinds = { lesson: "שיעור", exam: "מבחן", deadline: "הגשה" };
+const sources = { manual: "ידני", demo: "הדגמה", app: "אפליקציה", portal: "פורטל", moodle: "Moodle" };
+const esc = (value) =>
+  String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+const external = (label, href) =>
+  `<a href="${href}" target="_blank" rel="noopener noreferrer">${label} <span aria-hidden="true">↗</span></a>`;
+const iso = (day) => day.toISOString().slice(0, 10);
+const zone = "Asia/Jerusalem";
+function today() {
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(new Date());
+}
+const dayOf = (d) => new Date(d + "T12:00:00Z");
+const shift = (d, n) => iso(new Date(+dayOf(d) + 86400000 * n));
+const fmt = (date, options) => dayOf(date).toLocaleDateString("he-IL", { ...options, timeZone: zone });
+const dateLabel = (d) => fmt(d, { day: "numeric", month: "long", weekday: "long" });
+const time = (s) => s.slice(11, 16);
+const nowEvents = () => state.events.filter((e) => e.status === "confirmed");
+const download = (e) => "/api/calendar.ics?event_id=" + e.id;
+let selected = today(),
+  state = null,
+  toastTimer,
+  canDemo = false;
+function notify(msg) {
+  const target = dialog.open ? $("#notice") : $("#toast");
+  if (!target) return;
+  target.textContent = msg;
+  target.hidden = false;
+  if (!dialog.open) {
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (target.hidden = true), 4200);
+  }
+}
+function show(body) {
+  modal.innerHTML = body + '<p id="notice" role="alert" class="bad" hidden></p>';
+  dialog.showModal();
+}
+dialog.addEventListener("close", () => modal.replaceChildren());
+$(".close").onclick = () => dialog.close();
+async function api(path, data, method = data ? "POST" : "GET") {
+  const r = await fetch("/api/" + path, {
+    method,
+    headers: { "X-Companion": "1", "Content-Type": "application/json" },
+    body: data ? JSON.stringify(data) : undefined,
+  });
+  if (!r.ok) {
+    const err = new Error();
+    err.status = r.status;
+    throw err;
+  }
+  return r.json();
+}
+function failed(error) {
+  if (error.status === 401 && state) {
+    dialog.close();
+    state = null;
+    render();
+  }
+  notify(
+    {
+      401: "נדרשת הזמנה חדשה או כניסה מחדש.",
+      403: "הפעולה אינה זמינה בחשבון זה.",
+      409: "האירוע כבר קיים או שהתצוגה השתנתה. יש לבדוק שוב.",
+      413: "הקובץ גדול מדי.",
+      422: "יש לבדוק את הנתונים ואת זמני ההתחלה והסיום.",
+    }[error.status] || "לא ניתן להשלים את הפעולה. נסו שוב.",
+  );
+}
+async function refresh() {
+  state = await api("home");
+  render();
+}
+function welcome() {
+  main.innerHTML = `<div class="welcome"><section class="focus">${sprig}<h1>השבוע שלך ברידמן</h1>
+    <p>שיעורים, מבחנים והגשות בלוח אחד, עם מקום להכין פנייה למכללה.</p></section>
+    <form class="stack" id="login"><h2>כניסה עם הזמנה</h2>
+    <label>קוד הזמנה לעלה<input name="code" type="password" required autocomplete="off" minlength="32" maxlength="100" dir="ltr"></label>
+    <small>יש להזין רק קוד שנוצר עבור עלה. אין להזין תעודת זהות או סיסמה של המכללה.</small>
+    <button>כניסה</button>${canDemo ? '<button type="button" data-action="demo" class="secondary">סיור עם נתוני הדגמה</button>' : ""}</form></div>`;
+}
+function week() {
+  const current = nowEvents(),
+    start = shift(selected, -dayOf(selected).getUTCDay());
+  const rows = current.filter((e) => e.start.slice(0, 10) === selected);
+  const exam = current.find((e) => e.kind !== "lesson" && new Date(e.end) >= new Date());
+  const days = Array.from({ length: 7 }, (_, i) => {
+    const d = shift(start, i),
+      items = current.filter((e) => e.start.startsWith(d));
+    return `<button class="day" aria-label="${dateLabel(d)} · ${items.length} אירועים" data-day="${d}" aria-pressed="${d === selected}">
+    ${d === today() ? "היום" : ["א׳", "ב׳", "ג׳", "ד׳", "ה׳", "ו׳", "ש׳"][i]}
+    <strong>${Number(d.slice(-2))}</strong><span class="dots">${items
+      .slice(0, 4)
+      .map((e) => `<i class="${e.kind}"></i>`)
+      .join("")}</span></button>`;
+  }).join("");
+  main.innerHTML = `<div class="between intro"><div><h1>לוח הלימודים שלי</h1><p>${state.demo ? "נתונים לדוגמה בלבד. יציאה תמחק את השינויים." : "הלוח כולל אירועים שהוספת או ייבאת. אין סנכרון חי."}</p></div>
+ <div class="actions">${current.length ? '<a class="action secondary" href="/api/calendar.ics" download>↓ ייצוא ליומן</a>' : ""}
+ <button data-action="add">＋ הוספת אירוע</button></div></div>
+ <div class="layout"><section class="panel">
+ <div class="between"><h2>${fmt(selected, { month: "long", year: "numeric" })}</h2><div class="date">
+ <button class="plain" data-day="${shift(selected, -7)}" aria-label="שבוע קודם">→</button>
+ <button class="plain" data-day="${today()}">היום</button>
+ <button class="plain" data-day="${shift(selected, 7)}" aria-label="שבוע הבא">←</button></div></div>
+ <div class="weekbar">${days}</div>
+ <div class="between"><h3>${dateLabel(selected)}</h3><small>שעון ישראל</small></div>
+ ${
+   rows
+     .map(
+       (e) => `<div class="event ${e.kind}">
+ <div class="time" dir="ltr"><b>${time(e.start)}</b><small>${e.start === e.end ? "" : time(e.end)}</small></div>
+ <div class="info"><div class="line"><h3>${esc(e.title)}</h3><span class="tag">${kinds[e.kind]}</span></div><p>${esc(e.location) || sources[e.source]}</p></div>
+ <button class="plain" data-event="${e.id}">פרטים</button></div>`,
+     )
+     .join("") || '<p class="empty">אין אירועים ביום הזה.</p>'
+ }
+ <small>הייצוא יוצר קובץ חד־פעמי של כל האירועים הפעילים.</small>
+ </section><aside class="stack">
+ ${
+   exam
+     ? `<section class="focus">${sprig}<span class="tag">${exam.kind === "exam" ? "המבחן הקרוב" : "ההגשה הקרובה"}</span>
+ <h2>${esc(exam.title)}</h2><p>${dateLabel(exam.start.slice(0, 10))} · ${time(exam.start)}</p>
+ <p>${esc(exam.location)}</p><a href="${download(exam)}" download>הוספה ליומן ↓</a></section>`
+     : ""
+ }
+ <section class="panel"><h2>גישה מהירה</h2><div class="list">
+ <a href="#drafts">פנייה למכללה <span>←</span></a>
+ ${external("פורטל הסטודנטים", portal)}${external("Moodle", moodle)}
+ <a href="#connect">ייבוא והרשאות <span>←</span></a></div></section>
+ </aside></div><details><summary>כל המועדים בלוח</summary>
+ <div class="list">${current.map((e) => `<button data-day="${e.start.slice(0, 10)}">${esc(e.title)} · ${kinds[e.kind]} <bdi>${e.start.slice(0, 10)} · ${time(e.start)}</bdi></button>`).join("") || "אין אירועים"}</div></details>`;
+}
+function draftPanel(id) {
+  const draft = state.drafts.find((d) => d.id === id);
+  main.innerHTML = `<h1>פניות למכללה</h1><p>הטיוטה נשארת כאן. אפשר להעתיק את הנוסח ולהשלים את השליחה בטופס הרשמי.</p>
+ <div class="layout"><form id="draft" data-id="${id || ""}" class="panel stack">
+ <h2>${draft ? "עריכת טיוטה" : "פנייה חדשה"}</h2>
+ <label>סוג הפנייה<select name="category"><option value="academic">לימודים</option><option value="support">תמיכה טכנית</option><option value="documents">אישורים</option><option value="other">אחר</option></select></label>
+ <label>נושא<input name="subject" required maxlength="120" value="${esc(draft?.subject || "")}"></label>
+ <label>תוכן הפנייה<textarea name="body" required maxlength="3000" rows="5">${esc(draft?.body || "")}</textarea></label>
+ <small>בגרסת הניסוי אין לכלול שמות, מספרי זהות או מידע אישי.</small>
+ <div class="actions"><button>שמירת טיוטה</button>
+ <button type="button" class="secondary" data-action="copy">העתקת נוסח</button>
+ ${draft ? `<button type="button" class="plain danger" data-remove="${id}">מחיקה</button>` : ""}</div>
+ ${external("פתיחת טופס הפניות של המכללה", help)}</form>
+ <section class="panel"><div class="between"><h2>טיוטות</h2><button class="plain" data-action="new">＋ חדשה</button></div>
+ <div class="list">${state.drafts.map((d) => `<button data-draft="${d.id}">${esc(d.subject)} <span>←</span></button>`).join("") || "אין עדיין טיוטות"}</div></section></div>`;
+  if (draft) $("#draft").elements.category.value = draft.category;
+}
+function services() {
+  const groups = [
+    [
+      "לימודים",
+      '<a href="#week">מערכת ומבחנים <span>←</span></a>',
+      external("קורסים ב־Moodle", moodle),
+      external("ציונים דרך הפורטל", portal),
+    ],
+    [
+      "שירות ומינהל",
+      '<a href="#drafts">פנייה למכללה <span>←</span></a>',
+      external("כניסה לפורטל הסטודנטים", portal),
+      external("טופס שירות לסטודנטים", help),
+    ],
+    [
+      "קהילה",
+      external("אתר המכללה", college),
+      external("מועדון רידמן", college + "מועדון-רידמן-סטודנטים"),
+      external("מידע על קליניקות", college + "קליניקות-המתמחים-של-רידמן"),
+    ],
+  ];
+  main.innerHTML = `<h1>שירותי המכללה</h1><p>הקישורים נפתחים באתרים הרשמיים. ייתכן שתידרש שם כניסה נוספת.</p>
+ <div class="grid">${groups.map(([name, ...links]) => `<section class="panel"><h2>${name}</h2><div class="list">${links.join("")}</div></section>`).join("")}</div>
+ <section class="panel stack"><h2>עדיין דרך האפליקציה המקורית</h2><p>אישורים, בקשות, משובים, תשלומים, קרן שכר לימוד, הודעות, שאלות ותשובות, WhatsApp וערוצי המדיה של המכללה.</p></section>`;
+}
+function kindsList() {
+  return '<label>סוג האירוע<select name="kind"><option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
+}
+function connect() {
+  main.innerHTML = `<h1>חיבורים</h1><p>המערכת נפרדת מחשבון המכללה. אין כאן חיבור חי למקור חיצוני.</p>
+ <div class="layout"><section class="panel stack"><h2>ייבוא קובץ יומן</h2>
+ ${
+   state.demo
+     ? "<p>ייבוא קבצים זמין רק בחשבון עם הזמנה, כדי שלא ייכנס מידע אישי להדגמה.</p>"
+     : `<form class="stack" id="import">
+ <p>בחרו קובץ ICS מסוג אחד בלבד. האירועים יישמרו אחרי בדיקת התצוגה המקדימה ואישור.</p>
+ <label>מקור<select name="source"><option value="moodle">Moodle</option><option value="portal">פורטל</option><option value="app">אפליקציה</option></select></label>
+ ${kindsList()}<label>קובץ ICS<input name="file" type="file" required accept=".ics,text/calendar"></label>
+ <small>הקובץ יישלח לשרת לפענוח. בסביבת פיתוח משתמשים רק בקבצי הדגמה.</small>
+ <button>תצוגה מקדימה</button></form>`
+ }
+ </section><section class="panel stack"><h2>סוכנים אישיים</h2><p>הרשאה לשעה לקריאת שמות האירועים, הסוג, השעות והסטטוס בלוח הנוכחי בלבד. אין גישה למיקום או לטיוטות.</p>
+ <button data-action="grant">יצירת הרשאה לקריאה</button>
+ <div class="list">${state.grants.map((g) => `<div class="item"><span>${g.id.slice(0, 6)} · עד ${new Date(g.expires * 1000).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })}</span><button class="plain" data-revoke="${g.id}">ביטול</button></div>`).join("") || "אין הרשאות פעילות"}</div></section></div>`;
+}
+function render() {
+  $("nav").hidden = $("#exit").hidden = !state;
+  $("#mode").textContent = !state ? "מיזם סטודנטיאלי עצמאי" : state.demo ? "מצב הדגמה" : "חשבון ניסוי";
+  if (!state) {
+    welcome();
+    return;
+  }
+  const page = location.hash.slice(1);
+  const views = { drafts: draftPanel, services, connect, week };
+  const active = Object.hasOwn(views, page) ? page : "week";
+  document.querySelectorAll("nav a").forEach((a) => {
+    if (a.hash === "#" + active) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+  views[active]();
+}
+let pending = null;
+dialog.addEventListener("close", () => {
+  pending = null;
+});
+function localTime(day, clock) {
+  const wall = day + "T" + clock + ":00",
+    instant = Date.parse(wall + "Z");
+  const matches = [2, 3]
+    .map((offset) => new Date(instant - offset * 3600000))
+    .filter(
+      (d) =>
+        new Intl.DateTimeFormat("sv-SE", { timeZone: zone, dateStyle: "short", timeStyle: "medium" })
+          .format(d)
+          .replace(" ", "T") === wall,
+    );
+  if (matches.length !== 1) throw { status: 422 };
+  return matches[0].toISOString();
+}
+async function handleButton(b) {
+  const d = b.dataset;
+  if (d.day) {
+    selected = d.day;
+    week();
+    return;
+  }
+  if (d.draft) {
+    draftPanel(d.draft);
+    return;
+  }
+  if (d.revoke) {
+    await api("grants/" + d.revoke, {}, "DELETE");
+    await refresh();
+    notify("ההרשאה בוטלה");
+    return;
+  }
+  if (d.remove) {
+    if (confirm("למחוק את הטיוטה?")) {
+      await api("drafts/" + d.remove, {}, "DELETE");
+      await refresh();
+    }
+    return;
+  }
+  if (d.event) {
+    const e = state.events.find((e) => e.id === d.event);
+    show(`<div class="stack"><h2>${esc(e.title)}</h2><p>${dateLabel(selected)} · <bdi>${time(e.start)} – ${time(e.end)}</bdi></p>
+   <p>${esc(e.location)} · מקור ${sources[e.source]}</p><a href="${download(e)}" download>ייצוא ליומן</a>
+   <button data-cancel="${e.id}" class="secondary danger">הסרה מהלוח שלי בלבד</button></div>`);
+    return;
+  }
+  if (d.cancel) {
+    if (confirm("להסיר מהלוח המקומי? השינוי לא ישפיע על המכללה או על קובץ שכבר ייצאת.")) {
+      await api("events/" + d.cancel + "/cancel", {});
+      dialog.close();
+      await refresh();
+    }
+    return;
+  }
+  switch (d.action) {
+    case "demo":
+      await api("demo", {});
+      selected = today();
+      await refresh();
+      break;
+    case "new":
+      draftPanel();
+      break;
+    case "copy": {
+      const form = $("#draft").elements;
+      await navigator.clipboard.writeText(form.subject.value + "\n\n" + form.body.value);
+      notify("הנוסח הועתק. השליחה נעשית באתר המכללה.");
+      break;
+    }
+    case "grant": {
+      const result = await api("grants", {});
+      await refresh();
+      show(`<div class="stack"><h2>הרשאה לקריאה למשך שעה</h2><p>יש להעביר את הערך רק למאגר הסודות של הסוכן. הוא יוצג כאן פעם אחת בלבד.</p>
+    <input aria-label="קוד גישה חד־פעמי להצגה" readonly dir="ltr" value="${esc(result.token)}"></div>`);
+      break;
+    }
+    case "add":
+      show(`<form id="add" class="stack"><h2>אירוע בלוח האישי</h2>
+   ${kindsList()}<label>שם<input required name="title" maxlength="120"></label><label>מיקום<input name="location" maxlength="120"></label>
+   <label>תאריך בישראל<input name="day" type="date" required value="${selected}"></label>
+   <div class="actions"><label>התחלה<input name="start" type="time" required value="09:00"></label><label>סיום<input name="end" type="time" required value="10:30"></label></div>
+   <button>שמירה בלוח</button></form>`);
+      break;
+    case "commit":
+      await api("import", pending);
+      dialog.close();
+      location.hash = "#week";
+      await refresh();
+      notify("הלוח עודכן. אירועים שסומנו לבדיקה לא יובאו.");
+      break;
+  }
+}
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest(
+    "button[data-action],button[data-event],button[data-day],button[data-draft],button[data-cancel],button[data-revoke],button[data-remove]",
+  );
+  if (!b) return;
+  b.disabled = true;
+  try {
+    await handleButton(b);
+  } catch (err) {
+    failed(err);
+  } finally {
+    b.disabled = false;
+  }
+});
+document.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const form = ev.target,
+    values = Object.fromEntries(new FormData(form));
+  const button = form.querySelector("button");
+  button.disabled = true;
+  try {
+    switch (form.id) {
+      case "login":
+        await api("login", values);
+        await refresh();
+        break;
+      case "add": {
+        const { day, start, end, ...other } = values;
+        await api("events", { ...other, start: localTime(day, start), end: localTime(day, end) });
+        selected = day;
+        dialog.close();
+        await refresh();
+        break;
+      }
+      case "draft": {
+        const saved = await api("drafts" + (form.dataset.id ? "?draft_id=" + form.dataset.id : ""), values);
+        state = await api("home");
+        draftPanel(saved.id);
+        notify("הטיוטה נשמרה. היא לא נשלחה למכללה.");
+        break;
+      }
+      case "import": {
+        const { file, ...params } = values;
+        if (file.size > 400000) throw { status: 413 };
+        const data = { ...params, content: await file.text() };
+        const preview = await api("import", data);
+        pending = { ...data, preview_key: preview.preview_key };
+        const labels = {
+          create: "הוספה",
+          update: "עדכון",
+          review: "לבדיקה · לא ייובא",
+          unchanged: "ללא שינוי",
+        };
+        show(`<div class="stack"><h2>בדיקת הייבוא</h2><small>אירועים שלא ניתן לקרוא · ${preview.skipped}</small>
+ <div class="preview">${preview.changes.map((e) => `<p>${labels[e.action]} · ${esc(e.title)} · <bdi>${e.start.slice(0, 16)}</bdi> ${e.status === "cancelled" ? "· ביטול" : ""}</p>`).join("") || "לא נמצאו אירועים נתמכים"}</div>
+ ${preview.changes.some((e) => ["create", "update"].includes(e.action)) ? '<button data-action="commit">אישור הוספות ועדכונים</button>' : ""}</div>`);
+        break;
+      }
+    }
+  } catch (err) {
+    failed(err);
+  } finally {
+    button.disabled = false;
+  }
+});
+$("#exit").onclick = async () => {
+  try {
+    await api("logout", {});
+    state = null;
+    location.hash = "";
+    render();
+  } catch (err) {
+    failed(err);
+  }
+};
+window.addEventListener("hashchange", () => {
+  dialog.close();
+  render();
+  main.focus();
+});
+(async () => {
+  try {
+    canDemo = (await api("health")).demo;
+    await refresh();
+  } catch (err) {
+    render();
+    if (err.status !== 401) failed(err);
+  }
+})();

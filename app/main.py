@@ -1,0 +1,309 @@
+import os
+from contextlib import asynccontextmanager
+from datetime import UTC
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+
+from . import ingest, store
+from .calendar import snapshot
+
+
+@asynccontextmanager
+async def lifecycle(app):
+    store.init()
+    yield
+
+
+app = FastAPI(lifespan=lifecycle, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def demo_enabled():
+    return os.getenv("ALLOW_DEMO") == "1"
+
+
+def secure():
+    return os.getenv("LOCAL_HTTP") != "1"
+
+
+@app.middleware("http")
+async def privacy(request: Request, call_next):
+    if request.method not in ("GET", "HEAD") and (
+        request.headers.get("x-companion") != "1"
+        or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"
+        or request.headers.get("content-type", "").split(";")[0] != "application/json"
+    ):
+        return Response(status_code=403)
+    if request.method not in ("GET", "HEAD"):
+        size = request.headers.get("content-length", "0" if request.method == "DELETE" else "")
+        if not size.isdigit() or len(size) > 6 or int(size) > 524288:
+            return Response(status_code=413)
+    response = await call_next(request)
+    response.headers.update(
+        {
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "X-Content-Type-Options": "nosniff",
+            "X-Robots-Tag": "noindex",
+        }
+    )
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(request, error):
+    return JSONResponse({"detail": "invalid input"}, status_code=422)
+
+
+class Payload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class Invite(Payload):
+    code: str = Field(min_length=32, max_length=100)
+
+
+class Event(Payload):
+    kind: Literal["lesson", "exam", "deadline"]
+    title: str = Field(min_length=1, max_length=120)
+    start: AwareDatetime
+    end: AwareDatetime
+    location: str = Field(default="", max_length=120)
+
+
+class Draft(Payload):
+    category: Literal["academic", "support", "documents", "other"]
+    subject: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=3000)
+
+
+def connection():
+    with store.db() as conn:
+        yield conn
+
+
+def lookup(conn, raw, kind):
+    row = conn.execute(
+        """SELECT id,demo FROM account JOIN grant_key ON account.id=grant_key.account
+              WHERE digest=? AND kind=? AND expires>? AND active=1
+              AND (demo=0 OR created>?)""",
+        (store.digest(raw), kind, store.now(), store.now() - 86400),
+    ).fetchone()
+    if not row or (row["demo"] and not demo_enabled()):
+        raise HTTPException(401)
+    return row
+
+
+def user(request: Request, conn=Depends(connection)):
+    if request.headers.get("authorization"):
+        raise HTTPException(403)
+    return lookup(conn, request.cookies.get("campus", ""), "session")
+
+
+def issue(conn, uid, response):
+    response.set_cookie(
+        "campus",
+        store.grant(conn, uid, "session", 86400),
+        httponly=True,
+        max_age=86400,
+        samesite="strict",
+        secure=secure(),
+    )
+    return {"ok": True}
+
+
+@app.get("/api/health")
+def health():
+    return {"ok": True, "demo": demo_enabled()}
+
+
+@app.post("/api/demo")
+def demo(response: Response, conn=Depends(connection)):
+    if not demo_enabled():
+        raise HTTPException(404)
+    store.cleanup(conn)
+    return issue(conn, store.create(conn, demo=True), response)
+
+
+@app.post("/api/login")
+def login(payload: Invite, response: Response, conn=Depends(connection)):
+    conn.execute("BEGIN IMMEDIATE")
+    row = lookup(conn, payload.code, "invite")
+    conn.execute("DELETE FROM grant_key WHERE digest=?", (store.digest(payload.code),))
+    return issue(conn, row["id"], response)
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response, who=Depends(user), conn=Depends(connection)):
+    conn.execute("DELETE FROM grant_key WHERE digest=?", (store.digest(request.cookies["campus"]),))
+    if who["demo"]:
+        conn.execute("DELETE FROM account WHERE id=?", (who["id"],))
+    response.delete_cookie("campus")
+    return {"ok": True}
+
+
+@app.get("/api/home")
+def home(who=Depends(user), conn=Depends(connection)):
+    uid = who["id"]
+    drafts = conn.execute(
+        "SELECT id,category,subject,body FROM draft WHERE account=? ORDER BY updated DESC", (uid,)
+    )
+    grants = conn.execute(
+        "SELECT digest,expires FROM grant_key WHERE account=? AND kind='schedule:read' AND expires>?",
+        (uid, store.now()),
+    )
+    return {
+        "demo": bool(who["demo"]),
+        "events": store.events(conn, uid),
+        "drafts": [dict(row) for row in drafts],
+        "grants": [{"id": row["digest"][:24], "expires": row["expires"]} for row in grants],
+    }
+
+
+@app.post("/api/events")
+def add(payload: Event, who=Depends(user), conn=Depends(connection)):
+    if payload.end.astimezone(UTC) <= payload.start.astimezone(UTC):
+        raise HTTPException(422)
+    uid = who["id"]
+    start = payload.start.astimezone(store.TZ)
+    end = payload.end.astimezone(store.TZ)
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute(
+        """SELECT id FROM event WHERE account=? AND title=? AND kind=?
+                         AND start=? AND status='confirmed'""",
+        (uid, payload.title, payload.kind, start.isoformat()),
+    ).fetchone()
+    if row:
+        raise HTTPException(409)
+    return {
+        "id": store.add_event(
+            conn,
+            uid,
+            payload.kind,
+            payload.title,
+            start,
+            end,
+            payload.location,
+            "demo" if who["demo"] else "manual",
+        )
+    }
+
+
+@app.post("/api/events/{event_id}/cancel")
+def cancel(event_id: str, who=Depends(user), conn=Depends(connection)):
+    if not conn.execute(
+        """UPDATE event SET status='cancelled',revision=revision+1
+                       WHERE account=? AND id=? AND status='confirmed'""",
+        (who["id"], event_id),
+    ).rowcount:
+        raise HTTPException(404)
+    return {"ok": True}
+
+
+@app.get("/api/calendar.ics")
+def export(event_id: str | None = None, who=Depends(user), conn=Depends(connection)):
+    items = [
+        r
+        for r in store.events(conn, who["id"])
+        if (r["id"] == event_id if event_id is not None else r["status"] == "confirmed")
+    ]
+    if not items:
+        raise HTTPException(404)
+    return Response(
+        content=snapshot(items),
+        media_type="text/calendar",
+        headers={"Content-Disposition": 'attachment; filename="schedule.ics"'},
+    )
+
+
+@app.post("/api/drafts")
+def save(payload: Draft, draft_id: str | None = None, who=Depends(user), conn=Depends(connection)):
+    fields = (payload.category, payload.subject, payload.body, store.now(), who["id"])
+    if draft_id is None:
+        draft_id = store.new_id()
+        conn.execute(
+            "INSERT INTO draft(category,subject,body,updated,account,id) VALUES(?,?,?,?,?,?)",
+            (*fields, draft_id),
+        )
+    elif not conn.execute(
+        """UPDATE draft SET category=?,subject=?,body=?,updated=?
+                      WHERE account=? AND id=?""",
+        (*fields, draft_id),
+    ).rowcount:
+        raise HTTPException(404)
+    return {"id": draft_id}
+
+
+@app.delete("/api/drafts/{draft_id}")
+def discard(draft_id: str, who=Depends(user), conn=Depends(connection)):
+    if not conn.execute("DELETE FROM draft WHERE account=? AND id=?", (who["id"], draft_id)).rowcount:
+        raise HTTPException(404)
+    return {"ok": True}
+
+
+@app.post("/api/grants")
+def allow(who=Depends(user), conn=Depends(connection)):
+    return {"token": store.grant(conn, who["id"], "schedule:read", 3600), "expires_in": 3600}
+
+
+@app.delete("/api/grants/{grant_id}")
+def revoke(grant_id: str, who=Depends(user), conn=Depends(connection)):
+    if not conn.execute(
+        """DELETE FROM grant_key WHERE account=? AND kind='schedule:read'
+                          AND substr(digest,1,24)=?""",
+        (who["id"], grant_id),
+    ).rowcount:
+        raise HTTPException(404)
+    return {"ok": True}
+
+
+@app.get("/api/agent/schedule")
+def schedule(request: Request, conn=Depends(connection)):
+    scheme, _, raw = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not raw:
+        raise HTTPException(401)
+    who = lookup(conn, raw, "schedule:read")
+    return {
+        "source": "demo" if who["demo"] else "manual",
+        "live": False,
+        "timezone": "Asia/Jerusalem",
+        "events": [
+            {key: r[key] for key in ("kind", "title", "start", "end", "status")}
+            for r in store.events(conn, who["id"])
+        ],
+    }
+
+
+class Import(Payload):
+    source: Literal["portal", "moodle", "app"]
+    kind: Literal["lesson", "exam", "deadline"]
+    content: str = Field(min_length=20, max_length=400000)
+    preview_key: str | None = None
+
+
+@app.post("/api/import")
+def ingest_calendar(payload: Import, who=Depends(user), conn=Depends(connection)):
+    if who["demo"]:
+        raise HTTPException(403)
+    uid = who["id"]
+    try:
+        rows, skipped = ingest.parse(payload.content, payload.source, uid, payload.kind)
+    except Exception:
+        raise HTTPException(422) from None
+    conn.execute("BEGIN IMMEDIATE")
+    changes = ingest.apply(conn, uid, rows, False)
+    key = store.digest(str(changes) + str(skipped) + uid)
+    if payload.preview_key is not None:
+        if payload.preview_key != key:
+            raise HTTPException(409)
+        ingest.apply(conn, uid, rows, True)
+    return {"changes": changes, "skipped": skipped, "preview_key": key}
+
+
+app.mount("/", StaticFiles(directory=Path(__file__).resolve().parents[1] / "ui", html=True))

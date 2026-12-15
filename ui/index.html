@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#123f3c" />
+    <title>עלה · לוח הלימודים שלי</title>
+    <link rel="stylesheet" href="/campus.css" />
+    <script defer src="/campus.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="frame bar">
+        <a href="#week" class="brand" aria-label="עלה · לוח הלימודים">
+          <svg width="38" height="42" viewBox="0 0 40 44" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M20 41C19 24 4 30 2 12 19 13 21 24 20 41M20 41C18 19 17 7 37 2 39 23 25 16 20 41"
+            />
+            <path fill="#b26925" d="M24 36Q26 23 39 22Q37 34 24 36" /></svg
+          >עלה
+        </a>
+        <nav hidden aria-label="ראשי">
+          <a href="#week">לוח לימודים</a>
+          <a href="#drafts">פניות</a>
+          <a href="#services">שירותי המכללה</a>
+          <a href="#connect">חיבורים</a>
+        </nav>
+        <div class="identity">
+          <span id="mode">מיזם סטודנטיאלי עצמאי</span> <button hidden class="plain" id="exit">יציאה</button>
+        </div>
+      </div>
+    </header>
+    <main class="frame" id="main" tabindex="-1"><p>טוען את הלוח…</p></main>
+    <dialog>
+      <div id="modal"></div>
+      <button aria-label="סגירה" class="close plain">×</button>
+    </dialog>
+    <div role="status" aria-live="polite" id="toast" hidden></div>
+    <footer class="frame">פרויקט עצמאי לסטודנטים ברידמן · הקובע הוא המידע במערכות המכללה</footer>
+  </body>
+</html>

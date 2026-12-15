@@ -1,0 +1,9 @@
+{
+  "name": "Campus lab",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.13-bookworm",
+  "remoteUser": "vscode",
+  "postCreateCommand": "make setup && make test",
+  "forwardPorts": [8080],
+  "portsAttributes": {"8080": {"label": "Campus pilot", "onAutoForward": "notify", "visibility": "private"}},
+  "containerEnv": {"DATA_DIR": "/tmp/campus-lab"}
+}

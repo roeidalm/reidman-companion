@@ -1,0 +1,4 @@
+fastapi>=0.121,<1
+uvicorn>=0.34,<1
+tzdata>=2025.2
+icalendar>=6.3,<8

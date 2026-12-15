@@ -51,3 +51,4 @@
 *.gz
 *.jsonl
 .DS_Store
+!ruff.toml
