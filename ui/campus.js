@@ -108,6 +108,9 @@ function welcome() {
     <p>שיעורים, מבחנים והגשות בלוח אחד, עם מקום להכין פנייה למכללה.</p></section>
     <form class="stack" id="login">${canAccess ? '<button type="button" data-action="access">כניסה דרך Cloudflare Access</button>' : ''}<h2>כניסה עם הזמנה</h2>
     <label>קוד הזמנה לעלה<input name="code" type="password" required autocomplete="off" minlength="32" maxlength="100" dir="ltr"></label>
+    <details><summary>טעינת הזמנה מקובץ</summary>
+    <label>קובץ הזמנה לעלה<input type="file" id="invite-file" accept=".txt,text/plain"></label>
+    <small>הקוד נטען במכשיר. רק לחיצה על כניסה תשלח אותו לשרת.</small></details>
     <small>יש להזין רק קוד שנוצר עבור עלה. אין להזין תעודת זהות או סיסמה של המכללה.</small>
     <button>כניסה</button>${canDemo ? '<button type="button" data-action="demo" class="secondary">סיור עם נתוני הדגמה</button>' : ""}</form></div>`;
 }
@@ -209,6 +212,7 @@ function services() {
     [
       "שירות ומינהל",
       '<a href="#drafts">פנייה למכללה <span>←</span></a>',
+      '<a href="mobittireidman://" rel="noreferrer">פתיחת אפליקציית רידמן במכשיר <span>↗</span></a>',
       external("כניסה לפורטל הסטודנטים", portal),
       external("טופס שירות לסטודנטים", help),
       external("מסמכים ואישורים", student + "ishurim"),
@@ -412,6 +416,23 @@ document.addEventListener("click", async (ev) => {
     failed(err);
   } finally {
     b.disabled = false;
+  }
+});
+document.addEventListener("change", async (ev) => {
+  const field = ev.target;
+  if (field.id !== "invite-file") return;
+  const input = field.form.elements.namedItem("code");
+  input.value = "";
+  try {
+    const file = field.files[0];
+    if (!file || file.size > 110) throw new Error();
+    const code = (await file.text()).trim();
+    if (!/^[a-zA-Z0-9_-]{32,100}$/.test(code)) throw new Error();
+    input.value = code;
+  } catch {
+    notify("נדרש קובץ טקסט קטן עם קוד הזמנה לעלה בלבד.");
+  } finally {
+    field.value = "";
   }
 });
 document.addEventListener("submit", async (ev) => {
