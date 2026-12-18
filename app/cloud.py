@@ -63,6 +63,8 @@ def initialize():
             raise ValueError("Invalid public origin")
         with store.db() as conn:
             conn.executescript(SCHEMA)
+            if "origin" not in [r["name"] for r in conn.execute("PRAGMA table_info(consent)")]:
+                conn.execute("ALTER TABLE consent ADD COLUMN origin TEXT")
 
 
 def profile(conn, uid):
@@ -132,7 +134,11 @@ def status(conn, uid):
         r["name"]: dict(r)
         for r in conn.execute("SELECT name,status,checked,issues FROM integration WHERE account=?", (uid,))
     }
-    rows["client"] = (Path(os.getenv("CONFIG_DIR", "/run/reidman")) / "google.json").is_file()
+    rows["client"] = (
+        "oauth" in rows or (Path(os.getenv("CONFIG_DIR", "/run/reidman")) / "google.json").is_file()
+    )
+    if not rows["client"]:
+        rows["setup_client"] = provisioned_id(conn, uid)
     return rows
 
 
@@ -175,25 +181,56 @@ def request(url, *, fields=None, token=None, body=None, method=None, etag=None, 
     return json.loads(result) if result else {}
 
 
-def client():
+def provisioned_id(conn, uid):
+    try:
+        target, identifier = config("google-bootstrap").split()
+    except (FileNotFoundError, ValueError):
+        return None
+    if profile(conn, uid)[0] == target and re.fullmatch(
+        r"[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com", identifier
+    ):
+        return identifier
+
+
+def setup(conn, uid, secret):
+    conn.execute("BEGIN IMMEDIATE")
+    identifier = provisioned_id(conn, uid)
+    if not identifier or status(conn, uid)["client"] or not re.fullmatch(r"[a-zA-Z0-9_-]{20,200}", secret):
+        raise ValueError()
+    save(conn, uid, "oauth", dict(client_id=identifier, client_secret=secret), "ok")
+
+
+def client(conn, uid):
+    dedicated = read(conn, uid, "oauth")
+    if dedicated:
+        return dedicated
     data = json.loads(config("google.json"))["web"]
     return {k: data[k] for k in ("client_id", "client_secret")}
 
 
-def redirect():
-    return os.environ["PUBLIC_ORIGIN"] + "/api/calendar/google/callback"
+def redirect(origin):
+    if (
+        origin not in (os.environ["PUBLIC_ORIGIN"], os.getenv("RECOVERY_ORIGIN"))
+        or not origin
+        or not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", origin)
+    ):
+        raise ValueError()
+    return origin + "/api/calendar/google/callback"
 
 
-def begin(conn, uid):
+def begin(conn, uid, origin=None):
+    origin = origin or os.environ["PUBLIC_ORIGIN"]
+    redirect(origin)
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(store.digest(verifier))).decode().rstrip("=")
     conn.execute("DELETE FROM consent WHERE account=? OR expires<=?", (uid, store.now()))
     conn.execute(
-        "INSERT INTO consent VALUES(?,?,?,?)", (store.digest(state), uid, verifier, store.now() + 600)
+        "INSERT INTO consent(state,account,verifier,expires,origin) VALUES(?,?,?,?,?)",
+        (store.digest(state), uid, verifier, store.now() + 600, origin),
     )
     params = dict(
-        client_id=client()["client_id"],
-        redirect_uri=redirect(),
+        client_id=client(conn, uid)["client_id"],
+        redirect_uri=redirect(origin),
         response_type="code",
         access_type="offline",
         prompt="consent",
@@ -220,7 +257,7 @@ def finish(conn, state, cookie, code):
     conn.execute("BEGIN IMMEDIATE")
     row = conn.execute(
         """DELETE FROM consent WHERE state=? AND expires>?
-    RETURNING account,verifier""",
+    RETURNING account,verifier,origin""",
         (store.digest(state), store.now()),
     ).fetchone()
     conn.commit()
@@ -230,10 +267,10 @@ def finish(conn, state, cookie, code):
     tokens = request(
         TOKEN,
         fields=dict(
-            **client(),
+            **client(conn, uid),
             code=code,
             grant_type="authorization_code",
-            redirect_uri=redirect(),
+            redirect_uri=redirect(row["origin"]),
             code_verifier=row["verifier"],
         ),
     )
@@ -386,7 +423,9 @@ def write(token, job, by_id, row):
 
 
 def run_google(conn, uid, refresh):
-    tokens = request(TOKEN, fields=dict(**client(), refresh_token=refresh, grant_type="refresh_token"))
+    tokens = request(
+        TOKEN, fields=dict(**client(conn, uid), refresh_token=refresh, grant_type="refresh_token")
+    )
     token = tokens["access_token"]
     check_owner(conn, uid, token)
     if tokens.get("refresh_token"):

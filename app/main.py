@@ -365,10 +365,23 @@ def owner(who=Depends(user), conn=Depends(connection)):
     return who["id"]
 
 
-@app.post("/api/calendar/google/start")
-def google_start(response: Response, uid=Depends(owner), conn=Depends(connection)):
+class ClientSetup(Payload):
+    client_secret: str = Field(min_length=20, max_length=200)
+
+
+@app.post("/api/calendar/google/setup")
+def google_setup(payload: ClientSetup, uid=Depends(owner), conn=Depends(connection)):
     try:
-        state, url = cloud.begin(conn, uid)
+        cloud.setup(conn, uid, payload.client_secret)
+    except ValueError:
+        raise HTTPException(403) from None
+    return {"ok": True}
+
+
+@app.post("/api/calendar/google/start")
+def google_start(request: Request, response: Response, uid=Depends(owner), conn=Depends(connection)):
+    try:
+        state, url = cloud.begin(conn, uid, request.headers.get("origin"))
     except Exception:
         raise HTTPException(503) from None
     response.set_cookie("__Host-consent", state, secure=True, httponly=True, samesite="lax", max_age=600)

@@ -166,6 +166,39 @@ class Worker(unittest.TestCase):
         cloud.cycle()
         self.assertEqual(self.writes, ["POST"])
 
+    def test_bootstrap_is_bound_and_write_once(self):
+        root = Path(os.environ["CONFIG_DIR"])
+        (root / "google.json").unlink()
+        boot = root / "google-bootstrap"
+        public = "1-example.apps.googleusercontent.com"
+        secret = "fictional" * 4
+        with store.db() as conn:
+            boot.write_text("wrong " + public)
+            with self.assertRaises(ValueError):
+                cloud.setup(conn, self.uid, secret)
+            conn.rollback()
+            boot.write_text(store.digest(self.person) + " " + public)
+            cloud.setup(conn, self.uid, secret)
+            conn.commit()
+            self.assertNotIn(secret, json.dumps(cloud.status(conn, self.uid)))
+            self.assertEqual(cloud.client(conn, self.uid)["client_id"], public)
+            with self.assertRaises(ValueError):
+                cloud.setup(conn, self.uid, secret)
+
+    def test_redirect_allowlist(self):
+        with store.db() as conn:
+            with self.assertRaises(ValueError):
+                cloud.begin(conn, self.uid, "https://other.invalid")
+            with patch.dict(os.environ, RECOVERY_ORIGIN="https://backup.invalid:8443"):
+                state, url = cloud.begin(conn, self.uid, "https://backup.invalid:8443")
+                self.assertIn("backup.invalid%3A8443", url)
+                conn.commit()
+                cloud.finish(conn, state, state, "example")
+                self.assertIn(
+                    "https://backup.invalid:8443/api/calendar/google/callback",
+                    cloud.request.call_args_list[0].kwargs["fields"].values(),
+                )
+
     def test_disabled_profile(self):
         with store.db() as conn:
             conn.execute("UPDATE account SET active=0")

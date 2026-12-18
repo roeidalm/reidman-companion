@@ -250,6 +250,10 @@ function connections() {
   <p>בדיקה בכל חצי שעה. מצב השרת מציין מתי רץ התהליך. לכל חיבור יש בדיקה נפרדת.</p>
   ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("Moodle", "moodle")}
   <p>פורטל ואפליקציה · ייבוא מקובץ בלבד. ייבוא שאושר ישלח אירועים ליומן הראשי לאחר חיבור Google.</p>
+  ${c.setup_client ? `<details><summary>הגדרה ראשונית של לקוח Google</summary>
+  <form id="client-setup" class="stack"><p>רק עבור לקוח היישום שהוגדר מראש בשרת. אין להזין סיסמת Google.</p>
+  <small dir="ltr">${esc(c.setup_client)}</small><label>Client secret של היישום<input type="password" name="client_secret" dir="ltr" autocomplete="off" required minlength="20" maxlength="200"></label>
+  <button>שמירה מוצפנת של הגדרות הלקוח</button></form></details>` : ""}
   <div class="actions">${c.client ? '<button data-action="google">חיבור חשבון Google</button>' : '<small>נדרשת הגדרת לקוח Google בשרת</small>'}
   <button class="secondary" data-action="check">בדיקה עכשיו</button></div>
   <details><summary>חיבור מנוי יומן מ־Moodle</summary><form id="feed" class="stack">
@@ -443,6 +447,11 @@ document.addEventListener("submit", async (ev) => {
   button.disabled = true;
   try {
     switch (form.id) {
+      case "client-setup":
+        await api("calendar/google/setup", values);
+        form.reset();
+        await refresh();
+        break;
       case "feed":
         await api("calendar/moodle", values);
         form.reset();
