@@ -133,8 +133,16 @@ def issue(conn, uid, response):
 
 
 @app.get("/api/health")
-def health():
-    return {"ok": True, "demo": demo_enabled(), **({"cloud": True} if cloud.enabled() else {})}
+def health(request: Request):
+    return {
+        "ok": True,
+        "demo": demo_enabled(),
+        **(
+            {"cloud": True, "access": bool(request.headers.get("cf-access-jwt-assertion"))}
+            if cloud.enabled()
+            else {}
+        ),
+    }
 
 
 @app.post("/api/demo")
@@ -389,7 +397,7 @@ def callback(request: Request, conn=Depends(connection)):
 
 class Feed(Payload):
     url: str = Field(min_length=30, max_length=2048)
-    kind: Literal["lesson", "exam", "deadline"]
+    kind: Literal["auto", "lesson", "exam", "deadline"]
 
 
 @app.post("/api/calendar/moodle")

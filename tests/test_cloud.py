@@ -172,3 +172,18 @@ class Worker(unittest.TestCase):
         cloud.cycle()
         self.assertFalse(self.writes)
         self.assertFalse(cloud.request.called)
+
+    def test_mixed_feed(self):
+        for title, kind in (
+            ("מבחן מעשי", "exam"),
+            ("מועד הגשה", "deadline"),
+            ("שיעור ראשון", "lesson"),
+            ("שיעור הכנה למבחן", None),
+            ("עדכון לוח", None),
+            ("מבחן בוטל", None),
+        ):
+            rows, skipped = ingest.parse(
+                ICS.replace("Sample class", title), "moodle", self.uid, "auto", versions=True
+            )
+            self.assertEqual(skipped, int(kind is None))
+            self.assertEqual(rows[0]["kind"] if rows else None, kind)

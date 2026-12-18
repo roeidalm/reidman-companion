@@ -229,8 +229,8 @@ function services() {
  <div class="grid">${groups.map(([name, ...links]) => `<section class="panel"><h2>${name}</h2><div class="list">${links.join("")}</div></section>`).join("")}</div>
  <section class="panel stack"><h2>דרך מערכות המכללה</h2><p>לתשלומים, הצהרות ועדכון פרטים יש להיכנס לפורטל. משובים, קרן שכר לימוד, שאלות ותשובות ו־WhatsApp זמינים מתפריט האפליקציה. אם Moodle מבקש הזדהות אפשר לנסות להיכנס דרך ״השיעורים שלי״ בפורטל.</p></section>`;
 }
-function kindsList() {
-  return '<label>סוג האירוע<select name="kind"><option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
+function kindsList(auto = false) {
+  return '<label>סוג האירוע<select name="kind">' + (auto ? '<option value="auto">לפי כותרת האירוע · דילוג על כותרת לא ברורה</option>' : '') + '<option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
 }
 function connections() {
   const c = state.cloud;
@@ -249,9 +249,9 @@ function connections() {
   <div class="actions">${c.client ? '<button data-action="google">חיבור חשבון Google</button>' : '<small>נדרשת הגדרת לקוח Google בשרת</small>'}
   <button class="secondary" data-action="check">בדיקה עכשיו</button></div>
   <details><summary>חיבור מנוי יומן מ־Moodle</summary><form id="feed" class="stack">
-  <p>בחרו מנוי רשמי עם סוג אירוע אחד בלבד. הקישור האישי יישמר מוצפן וישמש לעדכונים אוטומטיים. קורסים ללא אירוע בלוח לא יופיעו כאן.</p>
+  <p>במנוי לאירועים מסוגים שונים בחרו זיהוי לפי הכותרת. הקישור האישי יישמר מוצפן וישמש לעדכונים אוטומטיים. קורסים ללא אירוע בלוח לא יופיעו כאן.</p>
   <label>קישור לייצוא לוח השנה<input type="password" dir="ltr" autocomplete="off" name="url" maxlength="2048" required></label>
-  ${kindsList()}<button>שמירה והפעלת סנכרון</button></form></details></section>`;
+  ${kindsList(true)}<button>שמירה והפעלת סנכרון</button></form></details></section>`;
 }
 function connect() {
   main.innerHTML = `<h1>חיבורים</h1><p>${calendarNotice()} ההזדהות למכללה מתבצעת באתרים הרשמיים.</p>
@@ -491,7 +491,7 @@ window.addEventListener("hashchange", () => {
   try {
     const health = await api("health");
     canDemo = health.demo;
-    canAccess = health.cloud;
+    canAccess = health.access;
     if (location.search === "?consent=failed") {
       history.replaceState(null, "", "/#connect");
       notify("חיבור Google נכשל. יש לבחור בחשבון המתאים ולאשר גישה ליומן.");

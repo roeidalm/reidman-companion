@@ -1,5 +1,6 @@
 """Preview and apply a bounded, user-provided iCalendar snapshot."""
 
+import re
 from datetime import UTC, datetime
 
 from icalendar import Calendar
@@ -15,6 +16,18 @@ def local(value):
     return value.astimezone(TZ)
 
 
+def course_kind(title):
+    rules = {
+        "deadline": r"\b(?:מועד הגשה|להגשה|הגשה|הגשת|להגיש עד|assignment due|due date|deadline)\b",
+        "exam": r"\b(?:מבחן|בחינה|בוחן|exam|examination)\b",
+        "lesson": r"\b(?:שיעור|הרצאה|מפגש|lecture|lesson)\b",
+    }
+    matches = [kind for kind, pattern in rules.items() if re.search(pattern, title, re.I)]
+    if len(matches) != 1 or re.search(r"\b(?:נדחה|בוטל|הכנה|cancelled|postponed)\b", title, re.I):
+        raise ValueError("unclear course event")
+    return matches[0]
+
+
 def parse(content, source, uid, kind, versions=False):
     raw = content.encode("utf-8")
     if not raw.lstrip().upper().startswith(b"BEGIN:VCALENDAR"):
@@ -28,6 +41,7 @@ def parse(content, source, uid, kind, versions=False):
                 raise ValueError("recurrence or malformed")
             key = str(item["UID"]).strip()
             title = str(item["SUMMARY"]).strip()
+            resolved = course_kind(title) if kind == "auto" else kind
             place = str(item.get("LOCATION", "")).strip()
             if not key or not title or max(len(title), len(place)) > 200:
                 raise ValueError("invalid fields")
@@ -38,7 +52,7 @@ def parse(content, source, uid, kind, versions=False):
                 end = start + item.decoded("DURATION")
             else:
                 end = start
-            if end.astimezone(UTC) < start.astimezone(UTC) or (end == start and kind != "deadline"):
+            if end.astimezone(UTC) < start.astimezone(UTC) or (end == start and resolved != "deadline"):
                 raise ValueError("missing or invalid end")
             status = str(item.get("STATUS", "CONFIRMED")).upper()
             if status not in ("CONFIRMED", "CANCELLED"):
@@ -52,7 +66,7 @@ def parse(content, source, uid, kind, versions=False):
                 "location": place,
                 "start": start.isoformat(),
                 "end": end.isoformat(),
-                "kind": kind,
+                "kind": resolved,
                 "source": source,
                 "status": status.lower(),
             }
