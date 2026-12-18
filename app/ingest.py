@@ -15,7 +15,7 @@ def local(value):
     return value.astimezone(TZ)
 
 
-def parse(content, source, uid, kind):
+def parse(content, source, uid, kind, versions=False):
     raw = content.encode("utf-8")
     if not raw.lstrip().upper().startswith(b"BEGIN:VCALENDAR"):
         raise ValueError("file required")
@@ -56,6 +56,12 @@ def parse(content, source, uid, kind):
                 "source": source,
                 "status": status.lower(),
             }
+            if versions and "LAST-MODIFIED" in item:
+                try:
+                    rows[eid]["modified"] = local(item.decoded("LAST-MODIFIED")).isoformat()
+                except (ValueError, TypeError):
+                    del rows[eid]
+                    raise
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             skipped += 1
     return list(rows.values()), skipped

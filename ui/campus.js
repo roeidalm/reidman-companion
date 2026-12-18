@@ -53,7 +53,7 @@ function calendarNotice() {
 let selected = today(),
   state = null,
   toastTimer,
-  canDemo = false;
+  canDemo = false, canAccess = false;
 function notify(msg) {
   const target = dialog.open ? $("#notice") : $("#toast");
   if (!target) return;
@@ -106,7 +106,7 @@ async function refresh() {
 function welcome() {
   main.innerHTML = `<div class="welcome"><section class="focus">${sprig}<h1>השבוע שלך ברידמן</h1>
     <p>שיעורים, מבחנים והגשות בלוח אחד, עם מקום להכין פנייה למכללה.</p></section>
-    <form class="stack" id="login"><h2>כניסה עם הזמנה</h2>
+    <form class="stack" id="login">${canAccess ? '<button type="button" data-action="access">כניסה דרך Cloudflare Access</button>' : ''}<h2>כניסה עם הזמנה</h2>
     <label>קוד הזמנה לעלה<input name="code" type="password" required autocomplete="off" minlength="32" maxlength="100" dir="ltr"></label>
     <small>יש להזין רק קוד שנוצר עבור עלה. אין להזין תעודת זהות או סיסמה של המכללה.</small>
     <button>כניסה</button>${canDemo ? '<button type="button" data-action="demo" class="secondary">סיור עם נתוני הדגמה</button>' : ""}</form></div>`;
@@ -232,9 +232,30 @@ function services() {
 function kindsList() {
   return '<label>סוג האירוע<select name="kind"><option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
 }
+function connections() {
+  const c = state.cloud;
+  if (!c) return "";
+  const labels = { waiting: "ממתין לבדיקה", ok: "תקין", review: "נדרשת בדיקה", reauth: "יש לחדש הרשאה", error: "הבדיקה נכשלה" };
+  function line(label, id) {
+    const r = c[id];
+    const last = r?.checked ? new Date(r.checked * 1000).toLocaleString("he-IL", { timeZone: zone }) : "";
+    return `<div class="item"><span><b>${label}</b> · ${r ? labels[r.status] : "טרם חובר"} ${r?.issues ? "(" + r.issues + ")" : ""}<br><small>${last}</small></span>
+    ${r && id !== "worker" ? `<button data-action="unlink" data-name="${id}" class="plain">ניתוק</button>` : ""}</div>`;
+  }
+  return `<section class="panel stack"><h2>סנכרון בענן</h2>
+  <p>בדיקה בכל חצי שעה. מצב השרת מציין מתי רץ התהליך. לכל חיבור יש בדיקה נפרדת.</p>
+  ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("Moodle", "moodle")}
+  <p>פורטל ואפליקציה · ייבוא מקובץ בלבד. ייבוא שאושר ישלח אירועים ליומן הראשי לאחר חיבור Google.</p>
+  <div class="actions">${c.client ? '<button data-action="google">חיבור חשבון Google</button>' : '<small>נדרשת הגדרת לקוח Google בשרת</small>'}
+  <button class="secondary" data-action="check">בדיקה עכשיו</button></div>
+  <details><summary>חיבור מנוי יומן מ־Moodle</summary><form id="feed" class="stack">
+  <p>בחרו מנוי רשמי עם סוג אירוע אחד בלבד. הקישור האישי יישמר מוצפן וישמש לעדכונים אוטומטיים. קורסים ללא אירוע בלוח לא יופיעו כאן.</p>
+  <label>קישור לייצוא לוח השנה<input type="password" dir="ltr" autocomplete="off" name="url" maxlength="2048" required></label>
+  ${kindsList()}<button>שמירה והפעלת סנכרון</button></form></details></section>`;
+}
 function connect() {
   main.innerHTML = `<h1>חיבורים</h1><p>${calendarNotice()} ההזדהות למכללה מתבצעת באתרים הרשמיים.</p>
- <div class="layout"><section class="panel stack"><h2>ייבוא קובץ יומן</h2>
+ ${connections()}<div class="layout"><section class="panel stack"><h2>ייבוא קובץ יומן</h2>
  ${
    state.demo
      ? "<p>ייבוא קבצים זמין רק בחשבון עם הזמנה, כדי שלא ייכנס מידע אישי להדגמה.</p>"
@@ -311,7 +332,7 @@ async function handleButton(b) {
     const e = state.events.find((e) => e.id === d.event);
     show(`<div class="stack"><h2>${esc(e.title)}</h2><p>${dateLabel(selected)} · <bdi>${time(e.start)} – ${time(e.end)}</bdi></p>
    <p>${esc(e.location)} · מקור ${sources[e.source]}</p>${calendarAction(e)}
-   <button data-cancel="${e.id}" class="secondary danger">הסרה מהלוח שלי בלבד</button></div>`);
+   ${state.cloud && state.calendar_links[e.id] ? "<small>ביטול דורש עדכון מפורש במקור.</small>" : `<button data-cancel="${e.id}" class="secondary danger">הסרה מהלוח שלי בלבד</button>`}</div>`);
     return;
   }
   if (d.cancel) {
@@ -323,6 +344,24 @@ async function handleButton(b) {
     return;
   }
   switch (d.action) {
+    case "access":
+      await api("access", {});
+      await refresh();
+      break;
+    case "google":
+      location.assign((await api("calendar/google/start", {})).url);
+      break;
+    case "unlink":
+      if (confirm("להפסיק את החיבור ולמחוק את ההרשאה השמורה בשרת? האירועים יישארו ביומן.")) {
+        await api("calendar/link/" + d.name, null, "DELETE");
+        await refresh();
+      }
+      break;
+    case "check":
+      await api("calendar/check", {});
+      notify("הבקשה נשלחה. זמני הבדיקות יתעדכנו בסיום.");
+      setTimeout(() => refresh().catch(failed), 4500);
+      break;
     case "demo":
       await api("demo", {});
       selected = today();
@@ -383,6 +422,11 @@ document.addEventListener("submit", async (ev) => {
   button.disabled = true;
   try {
     switch (form.id) {
+      case "feed":
+        await api("calendar/moodle", values);
+        form.reset();
+        await refresh();
+        break;
       case "login":
         await api("login", values);
         await refresh();
@@ -445,7 +489,13 @@ window.addEventListener("hashchange", () => {
 });
 (async () => {
   try {
-    canDemo = (await api("health")).demo;
+    const health = await api("health");
+    canDemo = health.demo;
+    canAccess = health.cloud;
+    if (location.search === "?consent=failed") {
+      history.replaceState(null, "", "/#connect");
+      notify("חיבור Google נכשל. יש לבחור בחשבון המתאים ולאשר גישה ליומן.");
+    }
     await refresh();
   } catch (err) {
     render();

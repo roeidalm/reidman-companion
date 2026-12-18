@@ -1,0 +1,174 @@
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from cryptography.fernet import Fernet
+
+from app import cloud, ingest, store, sync
+
+FEED = (
+    cloud.MOODLE
+    + "?"
+    + urlencode(dict(userid="7", authtoken="x" * 32, preset_what="all", preset_time="recentupcoming"))
+)
+ICS = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:meeting
+LAST-MODIFIED:20320401T080000Z
+SUMMARY:Sample class
+DTSTART:20320518T080000Z
+DTEND:20320518T090000Z
+STATUS:CONFIRMED
+END:VEVENT
+END:VCALENDAR"""
+
+
+class Worker(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                DATA_DIR=root,
+                CONFIG_DIR=root,
+                CLOUD_SYNC="1",
+                PUBLIC_ORIGIN="https://example.invalid",
+            )
+        )
+        Path(root, "key").write_bytes(Fernet.generate_key())
+        Path(root, "google.json").write_text(
+            json.dumps({"web": dict(client_id="example", client_secret="fictional")})
+        )
+        store.init()
+        cloud.initialize()
+        self.google = {}
+        self.writes = []
+        self.feed = ICS
+        self.person = "calendar"
+        with store.db() as conn:
+            self.uid = store.create(conn)
+            conn.execute("INSERT INTO sync_profile VALUES(?,?)", (self.uid, store.digest(self.person)))
+            cloud.save(conn, self.uid, "moodle", dict(url=FEED, kind="lesson"))
+            cloud.save(conn, self.uid, "google", "opaque")
+        self.enterContext(patch.object(cloud, "request", side_effect=self.net))
+
+    def net(self, url, method=None, etag=None, body=None, **kwargs):
+        if url == FEED:
+            return self.feed
+        if url == cloud.TOKEN:
+            return dict(access_token="sample", refresh_token="renewed")
+        if url == cloud.USERINFO:
+            return dict(email_verified=True, email=self.person)
+        if url.startswith(cloud.EVENTS + "?"):
+            return dict(items=list(self.google.values()))
+        if not method:
+            raise urllib.error.HTTPError(url, 410, "gone", None, None)
+        if method == "POST":
+            key = body["id"]
+            self.assertNotIn(key, self.google)
+            self.google[key] = dict(
+                id=key,
+                organizer={"self": True},
+                status="confirmed",
+                etag="one",
+                **{k: v for k, v in body.items() if k != "id"},
+            )
+        else:
+            key = url.split("/")[-1]
+            self.assertEqual(etag, self.google[key]["etag"])
+            if method == "DELETE":
+                del self.google[key]
+            else:
+                self.google[key].update(body, etag="two")
+        self.writes.append(method)
+        return {}
+
+    def test_cycle_create_repeat_move_omission_cancel(self):
+        cloud.cycle()
+        cloud.cycle()
+        self.assertEqual(self.writes, ["POST"])
+        original = list(self.google)
+        self.feed = ICS.replace("0518", "0519").replace("0401", "0402")
+        cloud.cycle()
+        self.assertEqual(list(self.google), original)
+        self.assertEqual(self.writes, ["POST", "PATCH"])
+        self.feed = "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR"
+        cloud.cycle()
+        self.assertEqual(list(self.google), original)
+        self.feed = ICS.replace("0401", "0403").replace("CONFIRMED", "CANCELLED")
+        cloud.cycle()
+        cloud.cycle()
+        self.assertEqual(self.writes, ["POST", "PATCH", "DELETE"])
+        with store.db() as conn:
+            self.assertEqual(cloud.status(conn, self.uid)["google"]["status"], "ok")
+            self.assertEqual(cloud.read(conn, self.uid, "google"), "renewed")
+            self.assertIsNone(sync.events(conn, self.uid)[0]["pending"])
+            self.assertNotIn(FEED, json.dumps(cloud.status(conn, self.uid)))
+            self.assertNotIn(
+                FEED.encode(), conn.execute("SELECT data FROM integration WHERE name='moodle'").fetchone()[0]
+            )
+
+    def test_wrong_account_and_user_edit(self):
+        self.person = "other"
+        cloud.cycle()
+        self.assertFalse(self.writes)
+        with store.db() as conn:
+            self.assertEqual(cloud.status(conn, self.uid)["google"]["status"], "reauth")
+        self.person = "calendar"
+        cloud.cycle()
+        next(iter(self.google.values()))["summary"] = "My edit"
+        self.feed = ICS.replace("0401", "0404").replace("CONFIRMED", "CANCELLED")
+        cloud.cycle()
+        with store.db() as conn:
+            self.assertEqual(cloud.status(conn, self.uid)["google"]["status"], "review")
+        self.assertEqual(self.writes, ["POST"])
+
+    def test_app_preview_and_cross_source_duplicate(self):
+        rows, _ = ingest.parse(ICS, "app", self.uid, "lesson", versions=True)
+        with store.db() as conn:
+            self.assertEqual(cloud.stage(conn, self.uid, rows, False)[0]["action"], "create")
+            self.assertEqual(sync.events(conn, self.uid), [])
+            cloud.stage(conn, self.uid, rows, True)
+        cloud.cycle()
+        with store.db() as conn:
+            self.assertEqual(len(sync.events(conn, self.uid)), 1)
+            self.assertEqual(cloud.status(conn, self.uid)["moodle"]["issues"], 1)
+
+    def test_consent_binding_and_replay(self):
+        with store.db() as conn:
+            state, url = cloud.begin(conn, self.uid)
+            self.assertIn("access_type=offline", url)
+            self.assertNotIn("fictional", url)
+            with self.assertRaises(ValueError):
+                cloud.finish(conn, state, "wrong", "sample")
+            conn.commit()
+            cloud.finish(conn, state, state, "sample")
+            with self.assertRaises(ValueError):
+                cloud.finish(conn, state, state, "sample")
+
+    def test_restricted_url_and_missing_version(self):
+        for url in (
+            FEED.replace("https:", "http:"),
+            FEED.replace(".il/", ".il.example.org/"),
+            FEED + "#x",
+            cloud.MOODLE,
+        ):
+            with self.assertRaises(ValueError):
+                cloud.moodle_url(url)
+        cloud.cycle()
+        self.feed = ICS.replace("LAST-MODIFIED:20320401T080000Z\n", "").replace("CONFIRMED", "CANCELLED")
+        cloud.cycle()
+        self.assertEqual(self.writes, ["POST"])
+
+    def test_disabled_profile(self):
+        with store.db() as conn:
+            conn.execute("UPDATE account SET active=0")
+        cloud.cycle()
+        self.assertFalse(self.writes)
+        self.assertFalse(cloud.request.called)

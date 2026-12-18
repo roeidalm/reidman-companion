@@ -1,4 +1,5 @@
 import os
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC
 from pathlib import Path
@@ -6,11 +7,11 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from . import ingest, store
+from . import cloud, ingest, store
 from .calendar import snapshot
 from .topics import TOPICS, valid_topic
 
@@ -18,7 +19,19 @@ from .topics import TOPICS, valid_topic
 @asynccontextmanager
 async def lifecycle(app):
     store.init()
-    yield
+    cloud.initialize()
+    if not cloud.enabled():
+        yield
+        return
+    stop = threading.Event()
+    worker = threading.Thread(target=cloud.serve, args=(stop,), daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        cloud.WAKE.set()
+        worker.join(3)
 
 
 app = FastAPI(lifespan=lifecycle, docs_url=None, redoc_url=None, openapi_url=None)
@@ -121,7 +134,7 @@ def issue(conn, uid, response):
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "demo": demo_enabled()}
+    return {"ok": True, "demo": demo_enabled(), **({"cloud": True} if cloud.enabled() else {})}
 
 
 @app.post("/api/demo")
@@ -166,6 +179,7 @@ def home(who=Depends(user), conn=Depends(connection)):
     return {
         "demo": bool(who["demo"]),
         "topics": TOPICS,
+        "cloud": cloud.status(conn, uid),
         "events": store.events(conn, uid),
         "calendar_links": managed,
         "drafts": [dict(row) for row in drafts],
@@ -204,6 +218,11 @@ def add(payload: Event, who=Depends(user), conn=Depends(connection)):
 
 @app.post("/api/events/{event_id}/cancel")
 def cancel(event_id: str, who=Depends(user), conn=Depends(connection)):
+    if (
+        cloud.profile(conn, who["id"])
+        and conn.execute("SELECT 1 FROM sync_link WHERE account=? AND id=?", (who["id"], event_id)).fetchone()
+    ):
+        raise HTTPException(409)
     if not conn.execute(
         """UPDATE event SET status='cancelled',revision=revision+1
                        WHERE account=? AND id=? AND status='confirmed'""",
@@ -305,17 +324,101 @@ def ingest_calendar(payload: Import, who=Depends(user), conn=Depends(connection)
         raise HTTPException(403)
     uid = who["id"]
     try:
-        rows, skipped = ingest.parse(payload.content, payload.source, uid, payload.kind)
+        managed = bool(cloud.profile(conn, uid))
+        rows, skipped = ingest.parse(payload.content, payload.source, uid, payload.kind, versions=managed)
     except Exception:
         raise HTTPException(422) from None
     conn.execute("BEGIN IMMEDIATE")
-    changes = ingest.apply(conn, uid, rows, False)
+    apply = cloud.stage if managed else ingest.apply
+    changes = apply(conn, uid, rows, False)
     key = store.digest(str(changes) + str(skipped) + uid)
     if payload.preview_key is not None:
         if payload.preview_key != key:
             raise HTTPException(409)
-        ingest.apply(conn, uid, rows, True)
+        apply(conn, uid, rows, True)
+        if managed:
+            conn.commit()
+            cloud.WAKE.set()
     return {"changes": changes, "skipped": skipped, "preview_key": key}
+
+
+@app.post("/api/access")
+def access(request: Request, response: Response, conn=Depends(connection)):
+    try:
+        uid = cloud.access_user(conn, request.headers.get("Cf-Access-Jwt-Assertion"))
+    except Exception:
+        raise HTTPException(401) from None
+    return issue(conn, uid, response)
+
+
+def owner(who=Depends(user), conn=Depends(connection)):
+    if not cloud.profile(conn, who["id"]) or not secure():
+        raise HTTPException(403)
+    return who["id"]
+
+
+@app.post("/api/calendar/google/start")
+def google_start(response: Response, uid=Depends(owner), conn=Depends(connection)):
+    try:
+        state, url = cloud.begin(conn, uid)
+    except Exception:
+        raise HTTPException(503) from None
+    response.set_cookie("__Host-consent", state, secure=True, httponly=True, samesite="lax", max_age=600)
+    return {"url": url}
+
+
+@app.get("/api/calendar/google/callback")
+def callback(request: Request, conn=Depends(connection)):
+    if not cloud.enabled() or not secure():
+        raise HTTPException(404)
+    try:
+        with cloud.LOCK:
+            cloud.finish(
+                conn,
+                request.query_params.get("state", ""),
+                request.cookies.get("__Host-consent", ""),
+                request.query_params.get("code", ""),
+            )
+        response = RedirectResponse("/#connect", 303)
+    except Exception:
+        conn.rollback()
+        response = RedirectResponse("/?consent=failed#connect", 303)
+    response.delete_cookie("__Host-consent", secure=True, httponly=True, samesite="lax")
+    return response
+
+
+class Feed(Payload):
+    url: str = Field(min_length=30, max_length=2048)
+    kind: Literal["lesson", "exam", "deadline"]
+
+
+@app.post("/api/calendar/moodle")
+def feed(payload: Feed, uid=Depends(owner), conn=Depends(connection)):
+    try:
+        url = cloud.moodle_url(payload.url)
+    except ValueError:
+        raise HTTPException(422) from None
+    with cloud.LOCK:
+        cloud.save(conn, uid, "moodle", dict(url=url, kind=payload.kind))
+        conn.commit()
+    cloud.WAKE.set()
+    return {"ok": True}
+
+
+@app.delete("/api/calendar/link/{name}")
+def unlink(name: Literal["google", "moodle"], uid=Depends(owner), conn=Depends(connection)):
+    with cloud.LOCK:
+        conn.execute("DELETE FROM integration WHERE account=? AND name=?", (uid, name))
+        if name == "google":
+            conn.execute("DELETE FROM consent WHERE account=?", (uid,))
+        conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/calendar/check")
+def check(uid=Depends(owner)):
+    cloud.WAKE.set()
+    return {"ok": True}
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).resolve().parents[1] / "ui", html=True))
