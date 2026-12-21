@@ -4,3 +4,4 @@ tzdata>=2025.2
 icalendar>=6.3,<8
 cryptography>=46,<50
 PyJWT>=2.12,<3
+playwright==1.66.0

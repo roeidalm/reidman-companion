@@ -1,4 +1,4 @@
-"""Single-process cloud worker. No browser state, institutional passwords or OTPs."""
+"""Single-process worker with encrypted per-account provider state and transient OTPs."""
 
 import base64
 import json
@@ -12,14 +12,16 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+from queue import Empty, Queue
 
 import jwt
 from cryptography.fernet import Fernet
 
-from . import ingest, store, sync
+from . import academic, campus, ingest, store, sync
 
 SCHEMA = (
     sync.SCHEMA
+    + academic.SCHEMA
     + """
 CREATE TABLE IF NOT EXISTS integration(
     account TEXT REFERENCES sync_profile ON DELETE CASCADE,
@@ -38,6 +40,9 @@ MOODLE = "https://moodle.reidman.co.il/calendar/export_execute.php"
 WAKE = threading.Event()
 LOCK = threading.Lock()
 INTERVAL = 1800
+CHALLENGES = {}
+CHALLENGE_LOCK = threading.Lock()
+RETRY = set()
 
 
 class Reconnect(Exception):
@@ -139,6 +144,12 @@ def status(conn, uid):
     )
     if not rows["client"]:
         rows["setup_client"] = provisioned_id(conn, uid)
+    if "portal" in rows:
+        data = read(conn, uid, "portal") or {}
+        rows["coverage"] = data.get("coverage", {})
+        rows["retry_login"] = bool(data.get("blocked") and data.get("credentials"))
+        with CHALLENGE_LOCK:
+            rows["challenge"] = uid in CHALLENGES
     return rows
 
 
@@ -315,6 +326,16 @@ def stage(conn, uid, rows, commit):
         action = "review"
         if same:
             action = "unchanged"
+        elif (
+            not old
+            and conn.execute(
+                """SELECT 1 FROM event WHERE account=? AND status='confirmed' AND start=?
+               AND (kind=? OR title=?)""",
+                (uid, item["start"], item["kind"], item["title"]),
+            ).fetchone()
+        ):
+            # A feed UID can refer to a deadline already found on a course page.
+            action = "review"
         elif (not old or modified) and (item["status"] != "cancelled" or modified):
             version = modified or datetime.now(UTC).isoformat()
             data = dict(item, key=key, version=version, explicit=True)
@@ -465,12 +486,123 @@ def run_google(conn, uid, refresh):
     return len(plan["jobs"])
 
 
+def challenge(conn, uid):
+    queue = Queue(maxsize=1)
+    with CHALLENGE_LOCK:
+        CHALLENGES[uid] = queue
+    try:
+        report(conn, uid, "portal", "otp")
+        conn.commit()
+        return queue.get(timeout=180)
+    except Empty:
+        raise campus.SignInRequired() from None
+    finally:
+        with CHALLENGE_LOCK:
+            CHALLENGES.pop(uid, None)
+
+
+def submit_code(uid, code):
+    with CHALLENGE_LOCK:
+        q = CHALLENGES.pop(uid, None)
+        if not q:
+            raise ValueError()
+        q.put_nowait(code)
+
+
+def run_portal(conn, uid, data):
+    from playwright.sync_api import sync_playwright
+
+    with CHALLENGE_LOCK:
+        retry = uid in RETRY
+        RETRY.discard(uid)
+    if data.get("blocked") and not retry:
+        return
+    full = retry or store.now() - data.get("last_full", 0) >= 6 * 3600
+    with sync_playwright() as engine:
+        browser = campus.browser(engine)
+        try:
+            try:
+                scan = campus.scan(browser, data, full)
+            except campus.SignInRequired:
+                if not data.get("credentials"):
+                    raise
+                # Mark the attempt before submitting, so a process restart cannot flood SMS.
+                data["blocked"] = True
+                save(conn, uid, "portal", data, "reauth")
+                conn.commit()
+                page = campus.fresh(browser, {})
+                try:
+                    campus.sign_in(page, data["credentials"], lambda: challenge(conn, uid))
+                    page.goto(campus.ROOT + "/exams", wait_until="domcontentloaded")
+                    page.get_by_text(campus.EXAMS, exact=True).wait_for()
+                    data.update(campus.snapshot(page))
+                    data.pop("blocked", None)
+                    save(conn, uid, "portal", data)
+                    conn.commit()
+                finally:
+                    page.context.close()
+                full = True
+                scan = campus.scan(browser, data, full)
+        finally:
+            browser.close()
+    saved, rows, issues, today, through, stats = scan
+    conn.execute("BEGIN IMMEDIATE")
+    if not conn.execute("SELECT 1 FROM account WHERE id=? AND active=1", (uid,)).fetchone():
+        raise ValueError()
+    changes = academic.apply(
+        conn,
+        uid,
+        rows,
+        today,
+        through,
+        scope={"portal", "moodle"} if full and not stats.get("course_failed") else {"portal"},
+    )
+    coverage = data.get("coverage", {})
+    if full:
+        if not stats.get("course_failed"):
+            data["last_full"] = store.now()
+            coverage.update(
+                full_checked=store.now(), full_lessons=stats["lessons"], full_weeks=stats["weeks"]
+            )
+        report(
+            conn,
+            uid,
+            "courses",
+            "error" if stats.get("course_failed") else "review" if stats["course_issues"] else "ok",
+            stats["course_issues"],
+        )
+    coverage.update(stats)
+    data.update(saved, coverage=coverage)
+    data.pop("blocked", None)
+    save(conn, uid, "portal", data)
+    pending = issues + changes["review"]
+    report(conn, uid, "portal", "review" if pending else "ok", pending)
+
+
+def poll_portal(conn, uid):
+    try:
+        data = read(conn, uid, "portal")
+        if data:
+            if data.get("blocked"):
+                report(conn, uid, "portal", "reauth")
+                conn.commit()
+            run_portal(conn, uid, data)
+    except campus.SignInRequired:
+        conn.rollback()
+        report(conn, uid, "portal", "reauth")
+    except Exception:
+        conn.rollback()
+        report(conn, uid, "portal", "error")
+    conn.commit()
+
+
 def cycle():
     with store.db() as conn:
         accounts = conn.execute("""SELECT account FROM sync_profile JOIN account ON account.id=sync_profile.account
             WHERE active=1 AND demo=0""").fetchall()
     for (uid,) in accounts:
         with LOCK, store.db() as conn:
+            poll_portal(conn, uid)
             for name, run in (("moodle", run_feed), ("google", run_google)):
                 try:
                     data = read(conn, uid, name)

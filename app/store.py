@@ -1,4 +1,4 @@
-"""State for an invitation-only pilot. Never stores institutional credentials."""
+"""State for an invitation-only pilot. Provider secrets belong to the encrypted integration store."""
 
 import hashlib
 import os

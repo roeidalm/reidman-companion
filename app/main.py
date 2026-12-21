@@ -426,12 +426,42 @@ def feed(payload: Feed, uid=Depends(owner), conn=Depends(connection)):
     return {"ok": True}
 
 
+class PortalCode(Payload):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+@app.post("/api/calendar/portal/code")
+def portal_code(payload: PortalCode, uid=Depends(owner)):
+    try:
+        cloud.submit_code(uid, payload.code)
+    except ValueError:
+        raise HTTPException(409) from None
+    return {"ok": True}
+
+
+@app.post("/api/calendar/portal/retry")
+def portal_retry(uid=Depends(owner), conn=Depends(connection)):
+    data = cloud.read(conn, uid, "portal")
+    if not data or not data.get("blocked") or not data.get("credentials"):
+        raise HTTPException(409)
+    with cloud.CHALLENGE_LOCK:
+        if uid in cloud.CHALLENGES or uid in cloud.RETRY:
+            raise HTTPException(409)
+        cloud.RETRY.add(uid)
+    cloud.WAKE.set()
+    return {"ok": True}
+
+
 @app.delete("/api/calendar/link/{name}")
-def unlink(name: Literal["google", "moodle"], uid=Depends(owner), conn=Depends(connection)):
+def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn=Depends(connection)):
     with cloud.LOCK:
         conn.execute("DELETE FROM integration WHERE account=? AND name=?", (uid, name))
         if name == "google":
             conn.execute("DELETE FROM consent WHERE account=?", (uid,))
+        if name == "portal":
+            conn.execute("DELETE FROM integration WHERE account=? AND name='courses'", (uid,))
+            with cloud.CHALLENGE_LOCK:
+                cloud.RETRY.discard(uid)
         conn.commit()
     return {"ok": True}
 

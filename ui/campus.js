@@ -239,17 +239,23 @@ function kindsList(auto = false) {
 function connections() {
   const c = state.cloud;
   if (!c) return "";
-  const labels = { waiting: "ממתין לבדיקה", ok: "תקין", review: "נדרשת בדיקה", reauth: "יש לחדש הרשאה", error: "הבדיקה נכשלה" };
+  const labels = { waiting: "ממתין לבדיקה", ok: "תקין", review: "נדרשת בדיקה", reauth: "יש לחדש הרשאה", error: "הבדיקה נכשלה", otp: "ממתין לקוד מהמכללה" };
+  const coverage = c.coverage || {};
   function line(label, id) {
     const r = c[id];
     const last = r?.checked ? new Date(r.checked * 1000).toLocaleString("he-IL", { timeZone: zone }) : "";
     return `<div class="item"><span><b>${label}</b> · ${r ? labels[r.status] : "טרם חובר"} ${r?.issues ? "(" + r.issues + ")" : ""}<br><small>${last}</small></span>
-    ${r && id !== "worker" ? `<button data-action="unlink" data-name="${id}" class="plain">ניתוק</button>` : ""}</div>`;
+    ${r && !["worker","courses"].includes(id) ? `<button data-action="unlink" data-name="${id}" class="plain">ניתוק</button>` : ""}</div>`;
   }
   return `<section class="panel stack"><h2>סנכרון בענן</h2>
   <p>בדיקה בכל חצי שעה. מצב השרת מציין מתי רץ התהליך. לכל חיבור יש בדיקה נפרדת.</p>
-  ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("Moodle", "moodle")}
-  <p>פורטל ואפליקציה · ייבוא מקובץ בלבד. ייבוא שאושר ישלח אירועים ליומן הראשי לאחר חיבור Google.</p>
+  ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
+  ${line("פורטל הסטודנטים", "portal")}${line("פעילויות בקורסי Moodle דרך הפורטל", "courses")}
+  ${c.challenge ? '<form id="portal-code" class="stack"><label>קוד חד־פעמי שנשלח מהמכללה<input type="password" inputmode="numeric" autocomplete="one-time-code" name="code" pattern="[0-9]{6}" maxlength="6" required></label><button>אימות בפורטל</button></form>' :
+    c.retry_login ? '<button data-action="portal-retry">ניסיון כניסה מחדש לפורטל</button>' : ""}
+  ${coverage.full_checked ? `<p>בבדיקה המלאה ב־${new Date(coverage.full_checked*1000).toLocaleString("he-IL",{timeZone:zone})} נמצאו ${coverage.full_lessons} שיעורים ב־${coverage.full_weeks} שבועות. נבדקו ${coverage.courses} קורסי Moodle ונמצאו ${coverage.deadlines} מועדי סגירה או הגשה.</p>` : ""}
+  ${coverage.gap ? `<p>מספר הקורסים המקושרים בפורטל שלא אומתו ב־Moodle הוא ${coverage.gap}. כדאי לבדוק אותם במקור.</p>` : ""}
+  <p>נתוני האפליקציה במכשיר אינם נקראים ישירות. אין צורך להעתיק שוב ליומן שיעורים שכבר מסונכרנים מהפורטל.</p>
   <p>אירועים שמסונכרנים ליומן Google מקבלים את ברירת המחדל של היומן. מי שיש לו הרשאה לצפות בפרטי האירועים ביומן יוכל לראות גם את פרטי הלימודים.</p>
   ${c.setup_client ? `<details><summary>הגדרה ראשונית של לקוח Google</summary>
   <form id="client-setup" class="stack"><p>רק עבור לקוח היישום שהוגדר מראש בשרת. אין להזין סיסמת Google.</p>
@@ -353,6 +359,11 @@ async function handleButton(b) {
     return;
   }
   switch (d.action) {
+    case "portal-retry":
+      await api("calendar/portal/retry", {});
+      notify("נשלחה בקשת כניסה לפורטל. אם יידרש קוד, יופיע כאן שדה אימות.");
+      setTimeout(() => refresh().catch(failed), 12000);
+      break;
     case "access":
       await api("access", {});
       await refresh();
@@ -448,6 +459,12 @@ document.addEventListener("submit", async (ev) => {
   button.disabled = true;
   try {
     switch (form.id) {
+      case "portal-code":
+        await api("calendar/portal/code", values);
+        form.reset();
+        notify("הקוד נשלח לבדיקה בפורטל.");
+        setTimeout(() => refresh().catch(failed), 5000);
+        break;
       case "client-setup":
         await api("calendar/google/setup", values);
         form.reset();

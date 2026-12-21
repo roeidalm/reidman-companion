@@ -31,6 +31,7 @@ jobs:
       - name: Smoke test the runtime
         run: |
           docker build -t campus:ci .
+          docker run --rm --read-only --tmpfs /tmp campus:ci python -c 'from playwright.sync_api import sync_playwright; from app.campus import browser; w=sync_playwright().start(); b=browser(w); b.new_page(); b.close(); w.stop()'
           docker run -d --name campus --read-only --tmpfs /state:uid=10001,gid=10001 --tmpfs /tmp -p 127.0.0.1:8096:8080 campus:ci
           curl --retry 8 --retry-all-errors --fail http://127.0.0.1:8096/api/health
           curl --fail http://127.0.0.1:8096/ | grep 'lang="he"'
