@@ -250,6 +250,7 @@ function connections() {
   <p>בדיקה בכל חצי שעה. מצב השרת מציין מתי רץ התהליך. לכל חיבור יש בדיקה נפרדת.</p>
   ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("Moodle", "moodle")}
   <p>פורטל ואפליקציה · ייבוא מקובץ בלבד. ייבוא שאושר ישלח אירועים ליומן הראשי לאחר חיבור Google.</p>
+  <p>אירועים שמסונכרנים ליומן Google מקבלים את ברירת המחדל של היומן. מי שיש לו הרשאה לצפות בפרטי האירועים ביומן יוכל לראות גם את פרטי הלימודים.</p>
   ${c.setup_client ? `<details><summary>הגדרה ראשונית של לקוח Google</summary>
   <form id="client-setup" class="stack"><p>רק עבור לקוח היישום שהוגדר מראש בשרת. אין להזין סיסמת Google.</p>
   <small dir="ltr">${esc(c.setup_client)}</small><label>Client secret של היישום<input type="password" name="client_secret" dir="ltr" autocomplete="off" required minlength="20" maxlength="200"></label>

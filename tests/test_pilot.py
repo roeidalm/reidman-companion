@@ -88,6 +88,7 @@ class Pilot(unittest.TestCase):
         data = self.a.get("/api/calendar.ics").content
         self.assertLessEqual(max(map(len, data.split(b"\r\n"))), 75)
         event = Calendar.from_ical(data).walk("VEVENT")[0]
+        self.assertNotIn("CLASS", event)
         self.assertEqual(str(event["LOCATION"]), EVENT["location"])
         self.assertIn(title.replace("\r", ""), str(event["SUMMARY"]))
 

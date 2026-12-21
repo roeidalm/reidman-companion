@@ -409,9 +409,13 @@ def write(token, job, by_id, row):
         request(path, method="DELETE", token=token, etag=etag)
         return
     src = job["body"]
+    if action == "update" and dict(sync.observed(by_id[remote]), visibility=src["visibility"]) == src:
+        # Preserve all other Google fields when upgrading a verified legacy event.
+        request(path, method="PATCH", body={"visibility": src["visibility"]}, token=token, etag=etag)
+        return
     body = dict(
         summary=src["title"],
-        visibility="private",
+        visibility=src["visibility"],
         location=src["location"],
         description=src["description"],
         start=dict(dateTime=src["start_time"], timeZone=store.TZ.key),

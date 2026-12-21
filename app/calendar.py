@@ -43,7 +43,6 @@ def snapshot(items):
                 *(["DTEND:" + utc(datetime.fromisoformat(row["end"]))] if row["end"] != row["start"] else []),
                 "SEQUENCE:" + str(row["revision"]),
                 "STATUS:" + row["status"].upper(),
-                "CLASS:PRIVATE",
                 "SUMMARY:" + prefix + " · " + escape(row["title"]),
                 "LOCATION:" + escape(row["location"]),
                 "END:VEVENT",

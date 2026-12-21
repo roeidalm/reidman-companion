@@ -91,6 +91,9 @@ class Worker(unittest.TestCase):
 
     def test_cycle_create_repeat_move_omission_cancel(self):
         cloud.cycle()
+        event = next(iter(self.google.values()))
+        self.assertEqual(event["visibility"], "default")
+        del event["visibility"]
         cloud.cycle()
         self.assertEqual(self.writes, ["POST"])
         original = list(self.google)
@@ -98,6 +101,7 @@ class Worker(unittest.TestCase):
         cloud.cycle()
         self.assertEqual(list(self.google), original)
         self.assertEqual(self.writes, ["POST", "PATCH"])
+        self.assertEqual(self.google[original[0]]["visibility"], "default")
         self.feed = "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR"
         cloud.cycle()
         self.assertEqual(list(self.google), original)
@@ -113,6 +117,67 @@ class Worker(unittest.TestCase):
             self.assertNotIn(
                 FEED.encode(), conn.execute("SELECT data FROM integration WHERE name='moodle'").fetchone()[0]
             )
+
+    def legacy_event(self):
+        cloud.cycle()
+        event = next(iter(self.google.values()))
+        event["visibility"] = "private"
+        old = sync.fingerprint(sync.observed(cloud.event(event)))
+        with store.db() as conn:
+            conn.execute("UPDATE sync_link SET previous=? WHERE remote=?", (old, event["id"]))
+        self.writes.clear()
+        cloud.request.reset_mock()
+        return event
+
+    def test_private_upgrade_is_conditional_minimal_and_idempotent(self):
+        event = self.legacy_event()
+        original = dict(event)
+        cloud.cycle()
+        self.assertEqual(self.writes, ["PATCH"])
+        (patch_call,) = [c for c in cloud.request.call_args_list if c.kwargs.get("method") == "PATCH"]
+        self.assertEqual(patch_call.args[0], cloud.EVENTS + "/" + original["id"])
+        self.assertEqual(patch_call.kwargs["etag"], original["etag"])
+        self.assertEqual(patch_call.kwargs["body"], {"visibility": "default"})
+        self.assertEqual(event, dict(original, visibility="default", etag="two"))
+        del event["visibility"]
+        cloud.cycle()
+        self.assertEqual(self.writes, ["PATCH"])
+        with store.db() as conn:
+            self.assertEqual(cloud.status(conn, self.uid)["google"]["status"], "ok")
+            self.assertIsNone(sync.events(conn, self.uid)[0]["pending"])
+
+    def test_already_default_retires_old_fingerprint_and_respects_new_private_edit(self):
+        event = self.legacy_event()
+        del event["visibility"]
+        cloud.cycle()
+        with store.db() as conn:
+            (row,) = sync.events(conn, self.uid)
+            self.assertEqual(row["previous"], sync.fingerprint(sync.payload(row)))
+            self.assertEqual(cloud.status(conn, self.uid)["google"]["status"], "ok")
+        event["visibility"] = "private"
+        cloud.cycle()
+        self.assertFalse(self.writes)
+        self.assertEqual(event["visibility"], "private")
+        with store.db() as conn:
+            self.assertEqual(cloud.status(conn, self.uid)["google"]["status"], "review")
+
+    def test_private_upgrade_skips_changed_or_unowned_events(self):
+        event = self.legacy_event()
+        original = dict(event)
+        for change in (
+            {"summary": "Edited title"},
+            {"organizer": {"self": False}},
+            {"attendees": [{"self": False}]},
+            {"visibility": "confidential"},
+            {"description": ""},
+            {"locked": True},
+        ):
+            with self.subTest(change=change):
+                self.google[event["id"]] = {**original, **change}
+                cloud.cycle()
+                self.assertFalse(self.writes)
+                with store.db() as conn:
+                    self.assertEqual(cloud.status(conn, self.uid)["google"]["status"], "review")
 
     def test_wrong_account_and_user_edit(self):
         self.person = "other"

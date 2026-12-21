@@ -180,7 +180,7 @@ END:VCALENDAR"""
         self.assertTrue(jobs[0]["body"]["end_time"].endswith("16:01:00+03:00"))
         self.assertIn("מבחן", jobs[1]["body"]["title"])
         for job in jobs:
-            self.assertEqual(job["body"]["visibility"], "private")
+            self.assertEqual(job["body"]["visibility"], "default")
 
     def test_fail_closed_on_invalid_account_unsafe_or_conflicting_input(self):
         with self.assertRaises(ValueError):

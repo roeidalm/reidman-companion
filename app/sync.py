@@ -182,7 +182,7 @@ def payload(row):
         end_time=end,
         location=row["location"],
         description=note + "\n" + marker(row),
-        visibility="private",
+        visibility="default",
         timezone_str=store.TZ.key,
     )
 
@@ -198,7 +198,8 @@ def observed(event):
         end_time=stamp(event["end"]),
         location=event.get("location") or "",
         description=event.get("description") or "",
-        visibility=event.get("visibility"),
+        # Google can omit this field for events inheriting calendar visibility.
+        visibility=event.get("visibility") or "default",
         timezone_str=store.TZ.key,
     )
 
@@ -246,7 +247,11 @@ def compare(row, calendar, gone):
         return "review", None
     actual = observed(event)
     if not cancelled and actual == payload(row):
-        return ("verified" if row["pending"] else "unchanged"), event["id"]
+        # A legacy event may already have been switched to default in Google.
+        # Retire its private fingerprint so future manual edits stay protected.
+        if row["pending"] or row["previous"] == fingerprint(dict(actual, visibility="private")):
+            return "verified", event["id"]
+        return "unchanged", event["id"]
     if row["pending"] or not remote or fingerprint(actual) != row["previous"]:
         return "review", None
     if cancelled:
