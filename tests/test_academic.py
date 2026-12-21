@@ -66,6 +66,8 @@ class Academics(unittest.TestCase):
     def test_ambiguous_move_or_duplicate_and_other_owner(self):
         item = lesson()
         self.assertEqual(self.apply(item, item), {"review": 2})
+        alias = dict(item, source="moodle", external="second-source")
+        self.assertEqual(self.apply(item, alias), {"review": 2})
         self.assertEqual(self.apply(item), {"create": 1})
         moved = dict(item, external="other-day", start=item["start"].replace("05-02", "05-03"))
         self.assertTrue(self.apply(moved)["review"])

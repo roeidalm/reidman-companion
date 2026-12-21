@@ -50,7 +50,7 @@ def lessons(weeks):
             try:
                 lines = [s.strip() for s in card["description"].splitlines() if s.strip()]
                 if len(lines) == 1 and re.search(
-                    "חג |תקופת בחינות|זכרון|זיכרון|שבועות|תשעה באב|ראש השנה|יום השואה|חופשה|חנוכה|עצמאות|יום כיפור",
+                    "חג |תקופת בחינות|זכרון|זיכרון|שבועות|תשעה באב|ראש השנה|יום השואה|חופשה|חנוכה|עצמאות|יום כיפור|סוכות|יוהכ",
                     lines[0],
                 ):
                     days_off += 1
@@ -188,6 +188,7 @@ def apply(conn, uid, items, today, through, *, bootstrap=False, scope=("portal",
     }
     counts = Counter()
     occurrences = Counter((v["source"], v["external"]) for v in items)
+    slots = Counter((v["kind"], v["start"]) for v in items if v["status"] == "confirmed")
     taken = {r["id"] for r in bindings.values()}
     missing = set()
     for key, link in bindings.items():
@@ -205,7 +206,13 @@ def apply(conn, uid, items, today, through, *, bootstrap=False, scope=("portal",
         key = origin, external
         link = bindings.get(key)
         prev = current[link["id"]] if link else None
-        if occurrences[key] != 1 or item["series"] in missing:
+        if occurrences[key] != 1 or (
+            item["series"] in missing
+            and (not prev or prev["start"] != item["start"] or prev["end"] != item["end"])
+        ):
+            counts["review"] += 1
+            continue
+        if not prev and slots[item["kind"], item["start"]] > 1:
             counts["review"] += 1
             continue
         if not prev and item["start"][:10] < today.isoformat():

@@ -14,7 +14,7 @@ RUN python -m unittest discover -s tests -v
 
 FROM base AS runtime
 ENV HOME=/tmp
-RUN apt-get update && apt-get install --no-install-recommends -y chromium-headless-shell fonts-liberation \
+RUN apt-get update && apt-get install --no-install-recommends -y chromium-headless-shell fonts-liberation libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.lock ./
 RUN pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r requirements.lock
