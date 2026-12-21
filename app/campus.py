@@ -13,6 +13,7 @@ ROOT = PORTAL + "/Portals/student"
 MOODLE = "https://moodle.reidman.co.il"
 EXAMS = "בחינות ומטלות עתידיות"
 WEEK = "מערכת שבועית"
+EXPIRED = re.compile(r"עבר\s+זמן\s+רב\s+מאז\s+השימוש\s+האחרון\s+במערכת[\s.,!…־-]*יש\s+להתחבר\s+מחדש")
 
 
 class SignInRequired(Exception):
@@ -32,6 +33,7 @@ def fresh(browser, saved):
         service_workers="block",
     )
     ctx.set_default_timeout(12500)
+    ctx.set_default_navigation_timeout(30000)
     page = ctx.new_page()
     if saved.get("session"):
         page.add_init_script(
@@ -45,9 +47,21 @@ def fresh(browser, saved):
     return page
 
 
-def snapshot(page):
-    if not page.url.startswith(ROOT + "/") or page.url.startswith(ROOT + "/login"):
+def login_prompt(page):
+    # The portal can keep the protected URL and render several identical inactivity notices.
+    notice = page.locator(".info-modal.system-modal:visible .body:visible").filter(has_text=EXPIRED)
+    return page.locator("input[type=password]:visible").or_(notice).first
+
+
+def check_session(page):
+    if not page.url.startswith(ROOT + "/"):
+        raise ValueError("unexpected college origin")
+    if page.url.startswith(ROOT + "/login") or login_prompt(page).is_visible():
         raise SignInRequired()
+
+
+def snapshot(page):
+    check_session(page)
     state = page.context.storage_state()
     state["cookies"] = [v for v in state["cookies"] if v["domain"].lstrip(".") == urlsplit(PORTAL).hostname]
     state["origins"] = [v for v in state["origins"] if v["origin"] == PORTAL]
@@ -58,9 +72,8 @@ def open_portal(page, part, landmark):
     response = page.goto(ROOT + "/" + part, wait_until="domcontentloaded")
     if not response or not response.ok:
         raise ValueError("portal unavailable")
-    landmark.or_(page.locator("input[type=password]:visible")).first.wait_for()
-    if page.url.startswith(ROOT + "/login") or page.locator("input[type=password]:visible").count():
-        raise SignInRequired()
+    landmark.or_(login_prompt(page)).first.wait_for(timeout=25000)
+    check_session(page)
     if page.url.split("?")[0] != ROOT + "/" + part or not landmark.first.is_visible():
         raise ValueError("unexpected college page")
 
@@ -70,13 +83,13 @@ def sign_in(page, credentials, ask):
 
     response = page.goto(ROOT + "/login", wait_until="domcontentloaded")
     password = page.locator("input[type=password]:visible")
-    password.wait_for()
+    password.wait_for(timeout=25000)
     if not response.ok or page.url != ROOT + "/login":
         raise SignInRequired()
     page.locator("input[type=text]:visible").fill(credentials["username"])
     password.fill(credentials["password"])
     page.get_by_role("button", name="כניסה", exact=True).click()
-    signed = page.locator('a[href="/Portals/student/exams"]')
+    signed = page.locator('a[href="/Portals/student/exams"]:visible')
     prompt = page.get_by_role("button", name="המשך", exact=True)
     try:
         prompt.or_(signed).first.wait_for(timeout=20000)
@@ -91,7 +104,7 @@ def sign_in(page, credentials, ask):
                 raise SignInRequired()
             inputs[0].fill(code)
             prompt.click()
-        signed.first.wait_for(timeout=16000)
+        signed.first.wait_for(timeout=25000)
     except BrowserTimeout:
         raise SignInRequired() from None
 
@@ -131,7 +144,8 @@ def schedule(page, today, n):
         page.wait_for_timeout(1200)
         expected = [(day + timedelta(days=d)).strftime("%d/%m") for d in range(6)]
         dates = re.findall(r"\d{2}/\d{2}", header.inner_text())
-        if dates != expected or page.locator("input[type=password]:visible,[role=dialog]:visible").count():
+        check_session(page)
+        if dates != expected or page.locator("[role=dialog]:visible,.system-modal:visible").count():
             raise ValueError("unconfirmed calendar coverage")
         cards = page.locator(".k-event:visible").evaluate_all("""xs=>xs.map(x=>({
             when:x.getAttribute('aria-label'),description:x.querySelector('.description')?.innerText.trim(),
@@ -198,8 +212,17 @@ def scan(browser, session, full):
                 dates, course_issues, metrics = moodle(page)
                 result.update(metrics, deadlines=len(dates), course_issues=course_issues)
                 rows.extend(dates)
+            except SignInRequired:
+                raise
             except Exception:
                 result.update(course_issues=1, course_failed=True)
         return snapshot(page), rows, issues + exam_issues, today, through, result
+    except SignInRequired:
+        raise
+    except Exception:
+        # A session can expire while the scheduler is switching weeks.
+        if not page.is_closed() and page.url.startswith(ROOT + "/"):
+            check_session(page)
+        raise
     finally:
         page.context.close()

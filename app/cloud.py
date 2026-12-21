@@ -147,9 +147,14 @@ def status(conn, uid):
     if "portal" in rows:
         data = read(conn, uid, "portal") or {}
         rows["coverage"] = data.get("coverage", {})
-        rows["retry_login"] = bool(data.get("blocked") and data.get("credentials"))
         with CHALLENGE_LOCK:
             rows["challenge"] = uid in CHALLENGES
+            rows["retry_login"] = bool(
+                data.get("blocked")
+                and data.get("credentials")
+                and rows["portal"]["status"] in ("reauth", "error")
+                and uid not in RETRY
+            )
     return rows
 
 
@@ -493,7 +498,10 @@ def challenge(conn, uid):
     try:
         report(conn, uid, "portal", "otp")
         conn.commit()
-        return queue.get(timeout=180)
+        code = queue.get(timeout=180)
+        report(conn, uid, "portal", "waiting")
+        conn.commit()
+        return code
     except Empty:
         raise campus.SignInRequired() from None
     finally:
@@ -528,13 +536,12 @@ def run_portal(conn, uid, data):
                     raise
                 # Mark the attempt before submitting, so a process restart cannot flood SMS.
                 data["blocked"] = True
-                save(conn, uid, "portal", data, "reauth")
+                save(conn, uid, "portal", data, "waiting")
                 conn.commit()
                 page = campus.fresh(browser, {})
                 try:
                     campus.sign_in(page, data["credentials"], lambda: challenge(conn, uid))
-                    page.goto(campus.ROOT + "/exams", wait_until="domcontentloaded")
-                    page.get_by_text(campus.EXAMS, exact=True).wait_for()
+                    campus.open_portal(page, "exams", page.get_by_text(campus.EXAMS, exact=True))
                     data.update(campus.snapshot(page))
                     data.pop("blocked", None)
                     save(conn, uid, "portal", data)

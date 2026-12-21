@@ -430,6 +430,11 @@ class PortalCode(Payload):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
 
+@app.get("/api/calendar/status")
+def calendar_status(uid=Depends(owner), conn=Depends(connection)):
+    return cloud.status(conn, uid)
+
+
 @app.post("/api/calendar/portal/code")
 def portal_code(payload: PortalCode, uid=Depends(owner)):
     try:
@@ -441,8 +446,7 @@ def portal_code(payload: PortalCode, uid=Depends(owner)):
 
 @app.post("/api/calendar/portal/retry")
 def portal_retry(uid=Depends(owner), conn=Depends(connection)):
-    data = cloud.read(conn, uid, "portal")
-    if not data or not data.get("blocked") or not data.get("credentials"):
+    if not cloud.status(conn, uid).get("retry_login"):
         raise HTTPException(409)
     with cloud.CHALLENGE_LOCK:
         if uid in cloud.CHALLENGES or uid in cloud.RETRY:

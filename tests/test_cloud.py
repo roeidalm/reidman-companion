@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 from cryptography.fernet import Fernet
 
-from app import cloud, ingest, store, sync
+from app import campus, cloud, ingest, store, sync
 
 FEED = (
     cloud.MOODLE
@@ -117,6 +117,59 @@ class Worker(unittest.TestCase):
             self.assertNotIn(
                 FEED.encode(), conn.execute("SELECT data FROM integration WHERE name='moodle'").fetchone()[0]
             )
+
+    def prepare_portal(self, *results):
+        self.enterContext(patch("playwright.sync_api.sync_playwright"))
+        self.enterContext(patch.object(campus, "browser"))
+        self.enterContext(patch.object(campus, "fresh"))
+        self.enterContext(patch.object(campus, "open_portal"))
+        self.enterContext(patch.object(campus, "snapshot", return_value=dict(session="renewed")))
+        self.scan = self.enterContext(patch.object(campus, "scan", side_effect=results))
+        self.login = self.enterContext(patch.object(campus, "sign_in"))
+        self.conn = self.enterContext(store.db())
+        self.saved = dict(
+            session="old",
+            credentials=dict(username="example", password="fictional"),
+            last_full=store.now(),
+            coverage=dict(full_weeks=44),
+        )
+        cloud.save(self.conn, self.uid, "portal", self.saved)
+        self.conn.commit()
+
+    def test_expiry_reauth_rescans_and_reuses_new_session(self):
+        from datetime import date
+
+        stats = dict(lessons=0, exams=0, weeks=44, course_issues=0)
+        result = (dict(session="current"), [], 0, date(2032, 1, 1), date(2032, 2, 1), stats)
+        self.prepare_portal(campus.SignInRequired(), result, result)
+        cloud.poll_portal(self.conn, self.uid)
+        cloud.poll_portal(self.conn, self.uid)
+        self.login.assert_called_once()
+        self.assertEqual([args.args[2] for args in self.scan.call_args_list], [False, True, False])
+        self.assertEqual(self.scan.call_args.args[1]["session"], "current")
+        self.assertEqual(cloud.status(self.conn, self.uid)["portal"]["status"], "ok")
+        self.assertNotIn("fictional", json.dumps(cloud.status(self.conn, self.uid)))
+        self.assertNotIn("blocked", cloud.read(self.conn, self.uid, "portal"))
+
+    def test_unsuccessful_challenge_pauses_until_requested(self):
+        self.prepare_portal(campus.SignInRequired(), campus.SignInRequired())
+        self.login.side_effect = campus.SignInRequired()
+        cloud.poll_portal(self.conn, self.uid)
+        cloud.poll_portal(self.conn, self.uid)
+        self.login.assert_called_once()
+        self.assertEqual(cloud.read(self.conn, self.uid, "portal"), dict(self.saved, blocked=True))
+        self.assertTrue(cloud.status(self.conn, self.uid)["retry_login"])
+        cloud.RETRY.add(self.uid)
+        cloud.poll_portal(self.conn, self.uid)
+        self.assertEqual(self.login.call_count, 2)
+        self.assertNotIn(self.uid, cloud.RETRY)
+
+    def test_portal_outage_never_submits_credentials(self):
+        self.prepare_portal(TimeoutError())
+        cloud.poll_portal(self.conn, self.uid)
+        self.login.assert_not_called()
+        self.assertEqual(cloud.read(self.conn, self.uid, "portal"), self.saved)
+        self.assertEqual(cloud.status(self.conn, self.uid)["portal"]["status"], "error")
 
     def legacy_event(self):
         cloud.cycle()

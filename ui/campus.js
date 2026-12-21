@@ -236,9 +236,7 @@ function services() {
 function kindsList(auto = false) {
   return '<label>סוג האירוע<select name="kind">' + (auto ? '<option value="auto">לפי כותרת האירוע · דילוג על כותרת לא ברורה</option>' : '') + '<option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
 }
-function connections() {
-  const c = state.cloud;
-  if (!c) return "";
+function connectionStatus(c) {
   const labels = { waiting: "ממתין לבדיקה", ok: "תקין", review: "נדרשת בדיקה", reauth: "יש לחדש הרשאה", error: "הבדיקה נכשלה", otp: "ממתין לקוד מהמכללה" };
   const coverage = c.coverage || {};
   function line(label, id) {
@@ -247,14 +245,19 @@ function connections() {
     return `<div class="item"><span><b>${label}</b> · ${r ? labels[r.status] : "טרם חובר"} ${r?.issues ? "(" + r.issues + ")" : ""}<br><small>${last}</small></span>
     ${r && !["worker","courses"].includes(id) ? `<button data-action="unlink" data-name="${id}" class="plain">ניתוק</button>` : ""}</div>`;
   }
-  return `<section class="panel stack"><h2>סנכרון בענן</h2>
-  <p>בדיקה בכל חצי שעה. מצב השרת מציין מתי רץ התהליך. לכל חיבור יש בדיקה נפרדת.</p>
-  ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
+  return `${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
   ${line("פורטל הסטודנטים", "portal")}${line("פעילויות בקורסי Moodle דרך הפורטל", "courses")}
-  ${c.challenge ? '<form id="portal-code" class="stack"><label>קוד חד־פעמי שנשלח מהמכללה<input type="password" inputmode="numeric" autocomplete="one-time-code" name="code" pattern="[0-9]{6}" maxlength="6" required></label><button>אימות בפורטל</button></form>' :
+  ${c.challenge ? '<form id="portal-code" class="stack"><label>קוד חד־פעמי שנשלח מהמכללה<input type="password" inputmode="numeric" autocomplete="one-time-code" name="code" pattern="[0-9]{6}" maxlength="6" required></label><small>השרת ממתין עד שלוש דקות מרגע בקשת הקוד. הקוד אינו נשמר.</small><button>אימות בפורטל</button></form>' :
     c.retry_login ? '<button data-action="portal-retry">ניסיון כניסה מחדש לפורטל</button>' : ""}
   ${coverage.full_checked ? `<p>בבדיקה המלאה ב־${new Date(coverage.full_checked*1000).toLocaleString("he-IL",{timeZone:zone})} נמצאו ${coverage.full_lessons} שיעורים ב־${coverage.full_weeks} שבועות. נבדקו ${coverage.courses} קורסי Moodle ונמצאו ${coverage.deadlines} מועדי סגירה או הגשה.</p>` : ""}
-  ${coverage.gap ? `<p>מספר הקורסים המקושרים בפורטל שלא אומתו ב־Moodle הוא ${coverage.gap}. כדאי לבדוק אותם במקור.</p>` : ""}
+  ${coverage.gap ? `<p>מספר הקורסים המקושרים בפורטל שלא אומתו ב־Moodle הוא ${coverage.gap}. כדאי לבדוק אותם במקור.</p>` : ""}`;
+}
+function connections() {
+  const c = state.cloud;
+  if (!c) return "";
+  return `<section class="panel stack"><h2>סנכרון בענן</h2>
+  <p>בדיקה בכל חצי שעה. מצב השרת מציין מתי רץ התהליך. לכל חיבור יש בדיקה נפרדת.</p>
+  <div class="stack" id="connection-status" aria-live="polite">${connectionStatus(c)}</div>
   <p>נתוני האפליקציה במכשיר אינם נקראים ישירות. אין צורך להעתיק שוב ליומן שיעורים שכבר מסונכרנים מהפורטל.</p>
   <p>אירועים שמסונכרנים ליומן Google מקבלים את ברירת המחדל של היומן. מי שיש לו הרשאה לצפות בפרטי האירועים ביומן יוכל לראות גם את פרטי הלימודים.</p>
   ${c.setup_client ? `<details><summary>הגדרה ראשונית של לקוח Google</summary>
@@ -362,7 +365,7 @@ async function handleButton(b) {
     case "portal-retry":
       await api("calendar/portal/retry", {});
       notify("נשלחה בקשת כניסה לפורטל. אם יידרש קוד, יופיע כאן שדה אימות.");
-      setTimeout(() => refresh().catch(failed), 12000);
+      b.hidden = true;
       break;
     case "access":
       await api("access", {});
@@ -380,7 +383,6 @@ async function handleButton(b) {
     case "check":
       await api("calendar/check", {});
       notify("הבקשה נשלחה. זמני הבדיקות יתעדכנו בסיום.");
-      setTimeout(() => refresh().catch(failed), 4500);
       break;
     case "demo":
       await api("demo", {});
@@ -463,7 +465,7 @@ document.addEventListener("submit", async (ev) => {
         await api("calendar/portal/code", values);
         form.reset();
         notify("הקוד נשלח לבדיקה בפורטל.");
-        setTimeout(() => refresh().catch(failed), 5000);
+        form.hidden = true;
         break;
       case "client-setup":
         await api("calendar/google/setup", values);
@@ -530,6 +532,25 @@ $("#exit").onclick = async () => {
     failed(err);
   }
 };
+let checkingStatus = false;
+setInterval(async () => {
+  const panel = $("#connection-status");
+  if (!panel || document.hidden || checkingStatus) return;
+  checkingStatus = true;
+  try {
+    const next = await api("calendar/status");
+    if (!panel.isConnected || !state?.cloud || !next) return;
+    if (next.challenge && state.cloud.challenge) return;
+    if (JSON.stringify(state.cloud) !== JSON.stringify(next)) {
+      state.cloud = next;
+      panel.innerHTML = connectionStatus(next);
+    }
+  } catch (err) {
+    if (err.status === 401) failed(err);
+  } finally {
+    checkingStatus = false;
+  }
+}, 5000);
 window.addEventListener("hashchange", () => {
   dialog.close();
   render();
