@@ -153,7 +153,12 @@ class Worker(unittest.TestCase):
 
     def test_unsuccessful_challenge_pauses_until_requested(self):
         self.prepare_portal(campus.SignInRequired(), campus.SignInRequired())
-        self.login.side_effect = campus.SignInRequired()
+
+        def unsuccessful(page, credentials, ask, before_submit):
+            before_submit()
+            raise campus.SignInRequired()
+
+        self.login.side_effect = unsuccessful
         cloud.poll_portal(self.conn, self.uid)
         cloud.poll_portal(self.conn, self.uid)
         self.login.assert_called_once()
@@ -163,6 +168,50 @@ class Worker(unittest.TestCase):
         cloud.poll_portal(self.conn, self.uid)
         self.assertEqual(self.login.call_count, 2)
         self.assertNotIn(self.uid, cloud.RETRY)
+
+    def test_failure_loading_form_does_not_disable_next_attempt(self):
+        self.prepare_portal(campus.SignInRequired(), campus.SignInRequired())
+        self.login.side_effect = TimeoutError()
+        cloud.poll_portal(self.conn, self.uid)
+        cloud.poll_portal(self.conn, self.uid)
+        self.assertEqual(self.login.call_count, 2)
+        self.assertNotIn("blocked", cloud.read(self.conn, self.uid, "portal"))
+        self.assertFalse(cloud.status(self.conn, self.uid)["retry_login"])
+
+    def test_expired_challenge_does_not_refresh_last_success_or_resend(self):
+        self.prepare_portal(campus.SignInRequired())
+        self.saved["coverage"]["last_success"] = store.now() - 3600
+        cloud.save(self.conn, self.uid, "portal", self.saved)
+        self.conn.commit()
+
+        def expire(page, credentials, ask, before_submit):
+            before_submit()
+            ask()
+
+        self.login.side_effect = expire
+        with patch.object(cloud, "CODE_WINDOW", 0):
+            cloud.poll_portal(self.conn, self.uid)
+        before = cloud.status(self.conn, self.uid)
+        self.assertEqual(before["portal"]["status"], "reauth")
+        self.assertTrue(before["retry_login"])
+        self.assertFalse(before["challenge"])
+        self.assertNotIn("challenge_until", before)
+        self.assertEqual(before["portal"]["last_success"], self.saved["coverage"]["last_success"])
+        with patch.object(store, "now", return_value=store.now() + 1800):
+            cloud.poll_portal(self.conn, self.uid)
+        self.assertEqual(cloud.status(self.conn, self.uid)["portal"], before["portal"])
+        self.login.assert_called_once()
+
+    def test_restart_with_interrupted_sign_in_requires_explicit_retry(self):
+        self.prepare_portal()
+        cloud.save(self.conn, self.uid, "portal", dict(self.saved, blocked=True), "otp")
+        self.conn.commit()
+        cloud.poll_portal(self.conn, self.uid)
+        state = cloud.status(self.conn, self.uid)
+        self.assertEqual(state["portal"]["status"], "reauth")
+        self.assertTrue(state["retry_login"])
+        self.assertFalse(state["challenge"])
+        self.login.assert_not_called()
 
     def test_portal_outage_never_submits_credentials(self):
         self.prepare_portal(TimeoutError())

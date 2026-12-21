@@ -40,6 +40,7 @@ MOODLE = "https://moodle.reidman.co.il/calendar/export_execute.php"
 WAKE = threading.Event()
 LOCK = threading.Lock()
 INTERVAL = 1800
+CODE_WINDOW = 180
 CHALLENGES = {}
 CHALLENGE_LOCK = threading.Lock()
 RETRY = set()
@@ -147,8 +148,14 @@ def status(conn, uid):
     if "portal" in rows:
         data = read(conn, uid, "portal") or {}
         rows["coverage"] = data.get("coverage", {})
+        portal = rows["portal"]
+        portal["last_success"] = rows["coverage"].get("last_success")
+        if not portal["last_success"] and portal["status"] in ("ok", "review"):
+            portal["last_success"] = portal["checked"]
         with CHALLENGE_LOCK:
-            rows["challenge"] = uid in CHALLENGES
+            rows["challenge"] = uid in CHALLENGES and portal["status"] == "otp"
+            if rows["challenge"]:
+                rows["challenge_until"] = portal["checked"] + CODE_WINDOW
             rows["retry_login"] = bool(
                 data.get("blocked")
                 and data.get("credentials")
@@ -498,7 +505,7 @@ def challenge(conn, uid):
     try:
         report(conn, uid, "portal", "otp")
         conn.commit()
-        code = queue.get(timeout=180)
+        code = queue.get(timeout=CODE_WINDOW)
         report(conn, uid, "portal", "waiting")
         conn.commit()
         return code
@@ -525,6 +532,9 @@ def run_portal(conn, uid, data):
         RETRY.discard(uid)
     if data.get("blocked") and not retry:
         return
+    if retry:
+        report(conn, uid, "portal", "waiting")
+        conn.commit()
     full = retry or store.now() - data.get("last_full", 0) >= 6 * 3600
     with sync_playwright() as engine:
         browser = campus.browser(engine)
@@ -534,13 +544,17 @@ def run_portal(conn, uid, data):
             except campus.SignInRequired:
                 if not data.get("credentials"):
                     raise
-                # Mark the attempt before submitting, so a process restart cannot flood SMS.
-                data["blocked"] = True
-                save(conn, uid, "portal", data, "waiting")
-                conn.commit()
+
+                # A network failure while loading the form is safe to retry. Once the
+                # button is pressed a restart must not cause another SMS.
+                def before_submit():
+                    data["blocked"] = True
+                    save(conn, uid, "portal", data, "waiting")
+                    conn.commit()
+
                 page = campus.fresh(browser, {})
                 try:
-                    campus.sign_in(page, data["credentials"], lambda: challenge(conn, uid))
+                    campus.sign_in(page, data["credentials"], lambda: challenge(conn, uid), before_submit)
                     campus.open_portal(page, "exams", page.get_by_text(campus.EXAMS, exact=True))
                     data.update(campus.snapshot(page))
                     data.pop("blocked", None)
@@ -578,7 +592,7 @@ def run_portal(conn, uid, data):
             "error" if stats.get("course_failed") else "review" if stats["course_issues"] else "ok",
             stats["course_issues"],
         )
-    coverage.update(stats)
+    coverage.update(stats, last_success=store.now())
     data.update(saved, coverage=coverage)
     data.pop("blocked", None)
     save(conn, uid, "portal", data)
@@ -587,10 +601,20 @@ def run_portal(conn, uid, data):
 
 
 def poll_portal(conn, uid):
+    def current_state():
+        row = conn.execute(
+            "SELECT status FROM integration WHERE account=? AND name='portal'", (uid,)
+        ).fetchone()
+        return row[0] if row else None
+
+    previous = current_state()
+    if not previous:
+        return
     try:
         data = read(conn, uid, "portal")
         if data:
-            if data.get("blocked"):
+            # Preserve the time of the actual attempt across blocked polling cycles.
+            if data.get("blocked") and previous in ("otp", "waiting"):
                 report(conn, uid, "portal", "reauth")
                 conn.commit()
             run_portal(conn, uid, data)
@@ -601,6 +625,19 @@ def poll_portal(conn, uid):
         conn.rollback()
         report(conn, uid, "portal", "error")
     conn.commit()
+    current = current_state()
+    if current != previous and {current, previous} & {"reauth", "error"}:
+        warn_portal(current)
+
+
+def warn_portal(state):
+    # Log only a generic change in service state, never an account or a request.
+    if state == "reauth":
+        print("Portal updates paused. Renew access on the private connections page.", flush=True)
+    elif state == "error":
+        print("Portal update failed. Check the private connections page.", flush=True)
+    elif state in ("ok", "review"):
+        print("Portal updates resumed.", flush=True)
 
 
 def cycle():

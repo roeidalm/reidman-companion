@@ -236,19 +236,35 @@ function services() {
 function kindsList(auto = false) {
   return '<label>סוג האירוע<select name="kind">' + (auto ? '<option value="auto">לפי כותרת האירוע · דילוג על כותרת לא ברורה</option>' : '') + '<option value="lesson">שיעור</option><option value="exam">מבחן</option><option value="deadline">הגשה</option></select></label>';
 }
+const israelTime = (stamp) => new Date(stamp * 1000).toLocaleString("he-IL", { timeZone: zone });
+function showPortalAlert(c) {
+  const alert = $("#portal-alert");
+  const status = c?.portal?.status;
+  const message = c?.challenge ? "המכללה שלחה קוד. יש לאמת את הכניסה כדי לחדש את הסנכרון." :
+    status === "reauth" || c?.retry_login ? "עדכוני הפורטל נעצרו. יש לחדש את הכניסה לרידמן." :
+    status === "error" ? "בדיקת הפורטל נכשלה. השרת ינסה שוב בבדיקה הבאה." : "";
+  const previous = c?.portal?.last_success;
+  const last = previous ? ` העדכון האחרון מהפורטל התקבל ב־${israelTime(previous)}.` :
+    c?.coverage?.full_checked ? ` הסריקה המלאה האחרונה הסתיימה ב־${israelTime(c.coverage.full_checked)}.` : "";
+  const link = location.hash === "#connect" ? "" : '<a href="#connect">מעבר לחיבורים</a>';
+  alert.hidden = !message;
+  alert.innerHTML = message ? message + last + " ייתכן ששינויים אחרונים עדיין אינם ביומן." + link : "";
+}
 function connectionStatus(c) {
   const labels = { waiting: "ממתין לבדיקה", ok: "תקין", review: "נדרשת בדיקה", reauth: "יש לחדש הרשאה", error: "הבדיקה נכשלה", otp: "ממתין לקוד מהמכללה" };
   const coverage = c.coverage || {};
   function line(label, id) {
     const r = c[id];
-    const last = r?.checked ? new Date(r.checked * 1000).toLocaleString("he-IL", { timeZone: zone }) : "";
+    const last = r?.checked ? "בדיקה אחרונה ב־" + israelTime(r.checked) : "";
     return `<div class="item"><span><b>${label}</b> · ${r ? labels[r.status] : "טרם חובר"} ${r?.issues ? "(" + r.issues + ")" : ""}<br><small>${last}</small></span>
     ${r && !["worker","courses"].includes(id) ? `<button data-action="unlink" data-name="${id}" class="plain">ניתוק</button>` : ""}</div>`;
   }
-  return `${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
-  ${line("פורטל הסטודנטים", "portal")}${line("פעילויות בקורסי Moodle דרך הפורטל", "courses")}
-  ${c.challenge ? '<form id="portal-code" class="stack"><label>קוד חד־פעמי שנשלח מהמכללה<input type="password" inputmode="numeric" autocomplete="one-time-code" name="code" pattern="[0-9]{6}" maxlength="6" required></label><small>השרת ממתין עד שלוש דקות מרגע בקשת הקוד. הקוד אינו נשמר.</small><button>אימות בפורטל</button></form>' :
+  const until = c.challenge_until ? new Date(c.challenge_until * 1000).toLocaleTimeString("he-IL", { timeZone: zone }) : "";
+  return `${c.challenge ? `<form id="portal-code" class="stack"><label>קוד חד־פעמי שנשלח מהמכללה<input type="password" dir="ltr" inputmode="numeric" autocomplete="one-time-code" name="code" pattern="[0-9]{6}" maxlength="6" required></label><small>השרת ממתין עד ${until} לפי שעון ישראל. הקוד אינו נשמר.</small><button>אימות בפורטל</button></form>` :
     c.retry_login ? '<button data-action="portal-retry">ניסיון כניסה מחדש לפורטל</button>' : ""}
+  ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
+  ${line("פורטל הסטודנטים", "portal")}${line("פעילויות בקורסי Moodle דרך הפורטל", "courses")}
+  ${c.portal?.last_success ? `<small>עדכון מוצלח אחרון מהפורטל ב־${israelTime(c.portal.last_success)}</small>` : ""}
   ${coverage.full_checked ? `<p>בבדיקה המלאה ב־${new Date(coverage.full_checked*1000).toLocaleString("he-IL",{timeZone:zone})} נמצאו ${coverage.full_lessons} שיעורים ב־${coverage.full_weeks} שבועות. נבדקו ${coverage.courses} קורסי Moodle ונמצאו ${coverage.deadlines} מועדי סגירה או הגשה.</p>` : ""}
   ${coverage.gap ? `<p>מספר הקורסים המקושרים בפורטל שלא אומתו ב־Moodle הוא ${coverage.gap}. כדאי לבדוק אותם במקור.</p>` : ""}`;
 }
@@ -289,6 +305,7 @@ function connect() {
  <div class="list">${state.grants.map((g) => `<div class="item"><span>${g.id.slice(0, 6)} · עד ${new Date(g.expires * 1000).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })}</span><button class="plain" data-revoke="${g.id}">ביטול</button></div>`).join("") || "אין הרשאות פעילות"}</div></section></div>`;
 }
 function render() {
+  showPortalAlert(state?.cloud);
   $("nav").hidden = $("#exit").hidden = !state;
   $("#mode").textContent = !state ? "מיזם סטודנטיאלי עצמאי" : state.demo ? "מצב הדגמה" : "חשבון ניסוי";
   if (!state) {
@@ -532,18 +549,22 @@ $("#exit").onclick = async () => {
     failed(err);
   }
 };
-let checkingStatus = false;
+let checkingStatus = false, lastStatusCheck = 0;
 setInterval(async () => {
   const panel = $("#connection-status");
-  if (!panel || document.hidden || checkingStatus) return;
+  if (!state?.cloud || document.hidden || checkingStatus) return;
+  if (!panel && Date.now() - lastStatusCheck < 30000) return;
+  const current = state;
   checkingStatus = true;
+  lastStatusCheck = Date.now();
   try {
     const next = await api("calendar/status");
-    if (!panel.isConnected || !state?.cloud || !next) return;
-    if (next.challenge && state.cloud.challenge) return;
+    if (current !== state || panel !== $("#connection-status") || !next) return;
+    if (next.challenge && state.cloud.challenge && next.challenge_until === state.cloud.challenge_until) return;
     if (JSON.stringify(state.cloud) !== JSON.stringify(next)) {
       state.cloud = next;
-      panel.innerHTML = connectionStatus(next);
+      showPortalAlert(next);
+      if (panel) panel.innerHTML = connectionStatus(next);
     }
   } catch (err) {
     if (err.status === 401) failed(err);

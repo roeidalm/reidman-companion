@@ -78,7 +78,7 @@ def open_portal(page, part, landmark):
         raise ValueError("unexpected college page")
 
 
-def sign_in(page, credentials, ask):
+def sign_in(page, credentials, ask, before_submit):
     from playwright.sync_api import TimeoutError as BrowserTimeout
 
     response = page.goto(ROOT + "/login", wait_until="domcontentloaded")
@@ -88,6 +88,9 @@ def sign_in(page, credentials, ask):
         raise SignInRequired()
     page.locator("input[type=text]:visible").fill(credentials["username"])
     password.fill(credentials["password"])
+    if page.url != ROOT + "/login":
+        raise SignInRequired()
+    before_submit()
     page.get_by_role("button", name="כניסה", exact=True).click()
     signed = page.locator('a[href="/Portals/student/exams"]:visible')
     prompt = page.get_by_role("button", name="המשך", exact=True)

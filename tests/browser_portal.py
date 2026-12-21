@@ -1,6 +1,7 @@
 """Offline browser regression check for the runtime image."""
 
 import unittest
+from unittest.mock import Mock
 
 from playwright.sync_api import sync_playwright
 
@@ -28,6 +29,32 @@ class BrowserPortal(unittest.TestCase):
             status, html = 503, notice
             with self.assertRaises(ValueError):
                 campus.exams(page)
+            browser.close()
+
+    def test_renewal_on_official_login_screen(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            for needs_code in (True, False):
+                page = campus.fresh(browser, {})
+                entry = '<input type="text"><input type="password"><button onclick="advance()">כניסה</button>'
+                prompt = """<div>הסיסמה נשלחה</div><input type="text">
+                    <button onclick="location.href='./exams'">המשך</button>"""
+                success = '<a href="/Portals/student/exams">בחינות</a>'
+                after = prompt if needs_code else success
+                html = entry + "<script>function advance(){document.body.innerHTML=`" + after + "`}</script>"
+
+                def respond(route):
+                    body = html if route.request.url == campus.ROOT + "/login" else success
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body)
+
+                page.route("**/*", respond)
+                guard = Mock()
+                answer = Mock(return_value="000000")
+                campus.sign_in(page, dict(username="example", password="fictional"), answer, guard)
+                guard.assert_called_once()
+                self.assertEqual(answer.call_count, int(needs_code))
+                self.assertTrue(page.get_by_text("בחינות").is_visible())
+                page.context.close()
             browser.close()
 
 

@@ -476,6 +476,21 @@ summary {
 .bad {
   color: #922626;
 }
+#portal-alert {
+  margin-top: 20px;
+  padding: 15px 20px;
+  background: #fff4dc;
+  color: #67430e;
+  border-inline-start: 4px solid #b26925;
+  border-radius: 10px;
+  line-height: 1.65;
+}
+#portal-alert a {
+  display: inline-block;
+  margin-inline-start: 10px;
+  text-decoration: underline;
+  font-weight: 700;
+}
 @media (max-width: 960px) {
   .bar {
     gap: 20px;
