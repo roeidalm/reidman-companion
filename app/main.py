@@ -1,17 +1,17 @@
 import os
 import threading
 from contextlib import asynccontextmanager
-from datetime import UTC
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from . import cloud, ingest, store
+from . import cloud, ingest, scheduling, store
 from .calendar import snapshot
 from .topics import TOPICS, valid_topic
 
@@ -30,7 +30,7 @@ async def lifecycle(app):
         yield
     finally:
         stop.set()
-        cloud.WAKE.set()
+        cloud.SCHEDULE.wake.set()
         worker.join(3)
 
 
@@ -104,7 +104,8 @@ def connection():
 
 def lookup(conn, raw, kind):
     row = conn.execute(
-        """SELECT id,demo FROM account JOIN grant_key ON account.id=grant_key.account
+        """SELECT id,demo,coalesce(category,'all') AS scope FROM account JOIN grant_key ON account.id=grant_key.account
+              LEFT JOIN agent_policy USING(digest)
               WHERE digest=? AND kind=? AND expires>? AND active=1
               AND (demo=0 OR created>?)""",
         (store.digest(raw), kind, store.now(), store.now() - 86400),
@@ -178,10 +179,15 @@ def home(who=Depends(user), conn=Depends(connection)):
         for row in conn.execute("SELECT id,remote,pending FROM sync_link WHERE account=?", (uid,)):
             managed[row["id"]] = "linked" if row["remote"] and not row["pending"] else "pending"
     drafts = conn.execute(
-        "SELECT id,category,subject,body FROM draft WHERE account=? ORDER BY updated DESC", (uid,)
+        """SELECT d.id,category,subject,body,t.reference,t.state,t.updated AS tracked_at
+        FROM draft d LEFT JOIN ticket t USING(account,id) WHERE d.account=?
+        ORDER BY coalesce(t.updated,d.updated) DESC""",
+        (uid,),
     )
     grants = conn.execute(
-        "SELECT digest,expires FROM grant_key WHERE account=? AND kind='schedule:read' AND expires>?",
+        """SELECT substr(digest,1,24) AS id,expires,coalesce(label,'') AS label,coalesce(category,'all') AS category
+        FROM grant_key LEFT JOIN agent_policy USING(digest)
+        WHERE account=? AND kind='schedule:read' AND expires>? ORDER BY expires DESC""",
         (uid, store.now()),
     )
     return {
@@ -191,7 +197,8 @@ def home(who=Depends(user), conn=Depends(connection)):
         "events": store.events(conn, uid),
         "calendar_links": managed,
         "drafts": [dict(row) for row in drafts],
-        "grants": [{"id": row["digest"][:24], "expires": row["expires"]} for row in grants],
+        "grants": [dict(row) for row in grants],
+        "changes": store.changes(conn, uid),
     }
 
 
@@ -269,11 +276,37 @@ def save(payload: Draft, draft_id: str | None = None, who=Depends(user), conn=De
         )
     elif not conn.execute(
         """UPDATE draft SET category=?,subject=?,body=?,updated=?
-                      WHERE account=? AND id=?""",
+                      WHERE account=? AND id=? AND NOT EXISTS (
+                          SELECT 1 FROM ticket t WHERE t.account=draft.account AND t.id=draft.id)""",
         (*fields, draft_id),
     ).rowcount:
         raise HTTPException(404)
     return {"id": draft_id}
+
+
+class Tracking(Payload):
+    reference: str = Field(min_length=1, max_length=64)
+    state: Literal["submitted", "answered", "closed"]
+
+
+@app.post("/api/drafts/{draft_id}/tracking")
+def track(draft_id: str, payload: Tracking, who=Depends(user), conn=Depends(connection)):
+    if not conn.execute(
+        """INSERT INTO ticket(account,id,reference,state,updated)
+        SELECT account,id,?,?,? FROM draft WHERE account=? AND id=?
+        ON CONFLICT(account,id) DO UPDATE SET reference=excluded.reference,
+            state=excluded.state,updated=excluded.updated""",
+        (payload.reference, payload.state, store.now(), who["id"], draft_id),
+    ).rowcount:
+        raise HTTPException(404)
+    return {"ok": True}
+
+
+@app.delete("/api/drafts/{draft_id}/tracking")
+def untrack(draft_id: str, who=Depends(user), conn=Depends(connection)):
+    if not conn.execute("DELETE FROM ticket WHERE account=? AND id=?", (who["id"], draft_id)).rowcount:
+        raise HTTPException(404)
+    return {"ok": True}
 
 
 @app.delete("/api/drafts/{draft_id}")
@@ -283,9 +316,20 @@ def discard(draft_id: str, who=Depends(user), conn=Depends(connection)):
     return {"ok": True}
 
 
+class AgentGrant(Payload):
+    label: str = Field(default="", max_length=40)
+    category: Literal["all", "lesson", "exam", "deadline"] = "all"
+    minutes: Literal[15, 60, 1440] = 60
+
+
 @app.post("/api/grants")
-def allow(who=Depends(user), conn=Depends(connection)):
-    return {"token": store.grant(conn, who["id"], "schedule:read", 3600), "expires_in": 3600}
+def allow(payload: AgentGrant, who=Depends(user), conn=Depends(connection)):
+    ttl = payload.minutes * 60
+    token = store.grant(conn, who["id"], "schedule:read", ttl)
+    conn.execute(
+        "INSERT INTO agent_policy VALUES(?,?,?)", (store.digest(token), payload.label, payload.category)
+    )
+    return {"token": token, "expires_in": ttl}
 
 
 @app.delete("/api/grants/{grant_id}")
@@ -300,14 +344,62 @@ def revoke(grant_id: str, who=Depends(user), conn=Depends(connection)):
 
 
 @app.get("/api/agent/schedule")
-def schedule(request: Request, conn=Depends(connection)):
+def schedule(
+    request: Request,
+    conn=Depends(connection),
+    *,
+    kind: Literal["lesson", "exam", "deadline"] | None = None,
+    start: date | None = None,
+    through: date | None = None,
+    upcoming: bool = False,
+    limit: int | None = Query(default=None, ge=1, le=100),
+):
     scheme, _, raw = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not raw:
         raise HTTPException(401)
     who = lookup(conn, raw, "schedule:read")
-    entries = store.events(conn, who["id"])
+    if start and through and through < start:
+        raise HTTPException(422)
+    category = who["scope"]
+    if category != "all" and kind and category != kind:
+        raise HTTPException(403)
+    selected = kind if category == "all" else category
+    now = store.now()
+    entries = []
+    for row in store.events(conn, who["id"]):
+        if selected and row["kind"] != selected:
+            continue
+        day = datetime.fromisoformat(row["start"]).astimezone(store.TZ).date()
+        if (start and day < start) or (through and day > through):
+            continue
+        if upcoming and (
+            row["status"] != "confirmed" or datetime.fromisoformat(row["end"]).timestamp() < now
+        ):
+            continue
+        entries.append(row)
     sources = {row["source"] for row in entries}
+    freshness = {}
+    if cloud.profile(conn, who["id"]):
+        for name, status, checked in conn.execute(
+            """SELECT name,status,checked FROM integration
+            WHERE account=? AND name IN ('portal','courses','moodle')""",
+            (who["id"],),
+        ):
+            if name == "courses" and selected not in (None, "deadline"):
+                continue
+            age = {
+                "portal": cloud.PORTAL_INTERVAL,
+                "moodle": cloud.INTERVAL,
+                "courses": 6 * 3600 + cloud.PORTAL_INTERVAL,
+            }[name]
+            freshness[name] = {
+                "checked": checked,
+                "needs_review": status != "ok" or not checked or now - checked > age,
+            }
     return {
+        "freshness": freshness,
+        "count": len(entries),
+        "scope": category,
         "source": "demo"
         if who["demo"]
         else next(iter(sources))
@@ -315,7 +407,9 @@ def schedule(request: Request, conn=Depends(connection)):
         else ("mixed" if sources else "empty"),
         "live": False,
         "timezone": "Asia/Jerusalem",
-        "events": [{key: r[key] for key in ("kind", "title", "start", "end", "status")} for r in entries],
+        "events": [
+            {key: r[key] for key in ("kind", "title", "start", "end", "status")} for r in entries[:limit]
+        ],
     }
 
 
@@ -346,7 +440,7 @@ def ingest_calendar(payload: Import, who=Depends(user), conn=Depends(connection)
         apply(conn, uid, rows, True)
         if managed:
             conn.commit()
-            cloud.WAKE.set()
+            cloud.SCHEDULE.request(uid, {"google"}, changed=True)
     return {"changes": changes, "skipped": skipped, "preview_key": key}
 
 
@@ -393,13 +487,12 @@ def callback(request: Request, conn=Depends(connection)):
     if not cloud.enabled() or not secure():
         raise HTTPException(404)
     try:
-        with cloud.LOCK:
-            cloud.finish(
-                conn,
-                request.query_params.get("state", ""),
-                request.cookies.get("__Host-consent", ""),
-                request.query_params.get("code", ""),
-            )
+        cloud.finish(
+            conn,
+            request.query_params.get("state", ""),
+            request.cookies.get("__Host-consent", ""),
+            request.query_params.get("code", ""),
+        )
         response = RedirectResponse("/#connect", 303)
     except Exception:
         conn.rollback()
@@ -419,10 +512,10 @@ def feed(payload: Feed, uid=Depends(owner), conn=Depends(connection)):
         url = cloud.moodle_url(payload.url)
     except ValueError:
         raise HTTPException(422) from None
-    with cloud.LOCK:
+    with cloud.account_lock(uid):
         cloud.save(conn, uid, "moodle", dict(url=url, kind=payload.kind))
         conn.commit()
-    cloud.WAKE.set()
+    cloud.SCHEDULE.request(uid, {"moodle", "google"}, changed=True)
     return {"ok": True}
 
 
@@ -452,13 +545,13 @@ def portal_retry(uid=Depends(owner), conn=Depends(connection)):
         if uid in cloud.CHALLENGES or uid in cloud.RETRY:
             raise HTTPException(409)
         cloud.RETRY.add(uid)
-    cloud.WAKE.set()
+    cloud.SCHEDULE.request(uid, {"portal"}, changed=True)
     return {"ok": True}
 
 
 @app.delete("/api/calendar/link/{name}")
 def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn=Depends(connection)):
-    with cloud.LOCK:
+    with cloud.account_lock(uid):
         conn.execute("DELETE FROM integration WHERE account=? AND name=?", (uid, name))
         if name == "google":
             conn.execute("DELETE FROM consent WHERE account=?", (uid,))
@@ -471,9 +564,9 @@ def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn
 
 
 @app.post("/api/calendar/check")
-def check(uid=Depends(owner)):
-    cloud.WAKE.set()
-    return {"ok": True}
+def check(uid=Depends(owner), portal_only: bool = False):
+    names = {"portal"} if portal_only else scheduling.SOURCES
+    return {"ok": True, "queued": cloud.SCHEDULE.request(uid, names)}
 
 
 app.mount("/", StaticFiles(directory=Path(__file__).resolve().parents[1] / "ui", html=True))

@@ -6,7 +6,6 @@ import os
 import re
 import secrets
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +18,7 @@ import jwt
 from cryptography.fernet import Fernet
 
 from . import academic, campus, ingest, store, sync
+from .scheduling import Scheduler, account_lock
 
 SCHEMA = (
     sync.SCHEMA
@@ -26,7 +26,7 @@ SCHEMA = (
     + """
 CREATE TABLE IF NOT EXISTS integration(
     account TEXT REFERENCES sync_profile ON DELETE CASCADE,
-    name TEXT NOT NULL, data BLOB, status TEXT NOT NULL, checked INTEGER, issues INTEGER DEFAULT 0,
+    name TEXT NOT NULL, data BLOB, status TEXT NOT NULL, checked INTEGER, issues INTEGER DEFAULT 0, next_check INTEGER,
     PRIMARY KEY(account,name));
 CREATE TABLE IF NOT EXISTS consent(
     state TEXT PRIMARY KEY, account TEXT REFERENCES sync_profile ON DELETE CASCADE,
@@ -38,8 +38,7 @@ USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
 EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 SCOPE = "openid email https://www.googleapis.com/auth/calendar.events.owned"
 MOODLE = "https://moodle.reidman.co.il/calendar/export_execute.php"
-WAKE = threading.Event()
-LOCK = threading.Lock()
+SCHEDULE = Scheduler()
 INTERVAL = 1800
 PORTAL_INTERVAL = 1200
 CODE_WINDOW = 180
@@ -73,6 +72,15 @@ def initialize():
             conn.executescript(SCHEMA)
             if "origin" not in [r["name"] for r in conn.execute("PRAGMA table_info(consent)")]:
                 conn.execute("ALTER TABLE consent ADD COLUMN origin TEXT")
+            if "next_check" not in [r["name"] for r in conn.execute("PRAGMA table_info(integration)")]:
+                conn.execute("ALTER TABLE integration ADD COLUMN next_check INTEGER")
+                # Legacy scans stored completion only. Allow for scan time on the first cycle.
+                conn.execute(
+                    """UPDATE integration SET next_check=checked+
+                    CASE WHEN name='portal' THEN ? ELSE ? END
+                    WHERE status IN ('ok','review')""",
+                    (PORTAL_INTERVAL - 120, INTERVAL),
+                )
 
 
 def profile(conn, uid):
@@ -127,11 +135,12 @@ def read(conn, uid, name):
     return data
 
 
-def report(conn, uid, name, status, issues=0):
+def report(conn, uid, name, status, issues=0, *, due=None):
     conn.execute(
-        """INSERT INTO integration(account,name,status,checked,issues) VALUES(?,?,?,?,?)
-    ON CONFLICT(account,name) DO UPDATE SET status=excluded.status,checked=excluded.checked,issues=excluded.issues""",
-        (uid, name, status, store.now(), issues),
+        """INSERT INTO integration(account,name,status,checked,issues,next_check) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(account,name) DO UPDATE SET status=excluded.status,checked=excluded.checked,
+    issues=excluded.issues,next_check=excluded.next_check""",
+        (uid, name, status, store.now(), issues, due),
     )
 
 
@@ -140,7 +149,9 @@ def status(conn, uid):
         return None
     rows = {
         r["name"]: dict(r)
-        for r in conn.execute("SELECT name,status,checked,issues FROM integration WHERE account=?", (uid,))
+        for r in conn.execute(
+            "SELECT name,status,checked,issues,next_check FROM integration WHERE account=?", (uid,)
+        )
     }
     rows["client"] = (
         "oauth" in rows or (Path(os.getenv("CONFIG_DIR", "/run/reidman")) / "google.json").is_file()
@@ -289,6 +300,11 @@ def finish(conn, state, cookie, code):
     if not row:
         raise ValueError()
     uid = row["account"]
+    with account_lock(uid):
+        exchange(conn, uid, row, code)
+
+
+def exchange(conn, uid, row, code):
     tokens = request(
         TOKEN,
         fields=dict(
@@ -304,7 +320,7 @@ def finish(conn, state, cookie, code):
         raise Reconnect()
     save(conn, uid, "google", tokens["refresh_token"])
     conn.commit()
-    WAKE.set()
+    SCHEDULE.request(uid, {"google"}, changed=True)
 
 
 def moodle_url(url):
@@ -539,8 +555,11 @@ def run_portal(conn, uid, data):
     if retry:
         report(conn, uid, "portal", "waiting")
         conn.commit()
+    started = store.now()
     print("Portal scan started.", flush=True)
-    full = retry or store.now() - data.get("last_full", 0) >= 6 * 3600
+    coverage = data.get("coverage", {})
+    incomplete = coverage.get("gap", 0) > 0 and "overview_checked" not in coverage
+    full = retry or incomplete or started - data.get("last_full", 0) >= 6 * 3600
     with sync_playwright() as engine:
         browser = campus.browser(engine)
         try:
@@ -588,9 +607,9 @@ def run_portal(conn, uid, data):
         through,
         scope={"portal", "moodle"} if full and not stats.get("course_failed") else {"portal"},
     )
-    coverage = data.get("coverage", {})
     if full:
         if not stats.get("course_failed"):
+            coverage.pop("course_failed", None)
             data["last_full"] = store.now()
             coverage.update(
                 full_checked=store.now(), full_lessons=stats["lessons"], full_weeks=stats["weeks"]
@@ -607,7 +626,7 @@ def run_portal(conn, uid, data):
     data.pop("blocked", None)
     save(conn, uid, "portal", data)
     pending = issues + changes["review"]
-    report(conn, uid, "portal", "review" if pending else "ok", pending)
+    report(conn, uid, "portal", "review" if pending else "ok", pending, due=started + PORTAL_INTERVAL)
     return any(changes[action] for action in ("create", "update", "cancel"))
 
 
@@ -621,21 +640,33 @@ def poll_portal(conn, uid):
     previous = current_state()
     if not previous:
         return
+    deadline = conn.execute(
+        "SELECT next_check FROM integration WHERE account=? AND name='portal'", (uid,)
+    ).fetchone()[0]
     changed = None
+    data = None
     try:
         data = read(conn, uid, "portal")
         if data:
             # Preserve the time of the actual attempt across blocked polling cycles.
-            if data.get("blocked") and previous in ("otp", "waiting"):
+            if data.get("blocked") and previous != "reauth":
                 report(conn, uid, "portal", "reauth")
                 conn.commit()
             changed = run_portal(conn, uid, data)
+        else:
+            report(conn, uid, "portal", "reauth")
     except campus.SignInRequired:
         conn.rollback()
         report(conn, uid, "portal", "reauth")
     except Exception:
         conn.rollback()
-        report(conn, uid, "portal", "error")
+        if data and data.get("blocked"):
+            report(conn, uid, "portal", "reauth")
+        else:
+            # A failed manual check cannot postpone an earlier scheduled read.
+            now = store.now()
+            due = min(now + 300, deadline) if deadline and deadline > now else now + 300
+            report(conn, uid, "portal", "error", due=due)
     conn.commit()
     if changed is not None:
         print("Portal scan completed.", flush=True)
@@ -655,51 +686,48 @@ def warn_portal(state):
         print("Portal updates resumed.", flush=True)
 
 
+def sync_account(uid, names):
+    with account_lock(uid), store.db() as conn:
+        if not conn.execute(
+            """SELECT 1 FROM sync_profile p JOIN account a ON a.id=p.account
+                WHERE p.account=? AND active=1 AND demo=0""",
+            (uid,),
+        ).fetchone():
+            return
+        changed = "portal" in names and poll_portal(conn, uid)
+        for name, run in (("moodle", run_feed), ("google", run_google)):
+            if name not in names and not (name == "google" and changed):
+                continue
+            due = store.now() + INTERVAL
+            try:
+                data = read(conn, uid, name)
+                if not data:
+                    continue
+                before = conn.total_changes
+                issues = run(conn, uid, data)
+                if name == "moodle" and conn.total_changes > before:
+                    changed = True
+                report(conn, uid, name, "review" if issues else "ok", issues, due=due)
+            except Reconnect:
+                conn.rollback()
+                report(conn, uid, name, "reauth", due=due)
+            except Exception:
+                conn.rollback()
+                report(conn, uid, name, "error", due=due)
+            conn.commit()
+        report(conn, uid, "worker", "ok", due=store.now() + PORTAL_INTERVAL)
+        conn.execute("DELETE FROM consent WHERE expires<=?", (store.now(),))
+
+
 def cycle(*, portal=True, providers=True):
+    """Explicit operator pass. The service dispatches only due sources."""
+    names = ({"portal"} if portal else set()) | ({"moodle", "google"} if providers else set())
     with store.db() as conn:
         accounts = conn.execute("""SELECT account FROM sync_profile JOIN account ON account.id=sync_profile.account
             WHERE active=1 AND demo=0""").fetchall()
     for (uid,) in accounts:
-        with LOCK, store.db() as conn:
-            changed = portal and poll_portal(conn, uid)
-            for name, run in (("moodle", run_feed), ("google", run_google)):
-                if not providers and not (name == "google" and changed):
-                    continue
-                try:
-                    data = read(conn, uid, name)
-                    if not data:
-                        continue
-                    issues = run(conn, uid, data)
-                    report(conn, uid, name, "review" if issues else "ok", issues)
-                except Reconnect:
-                    conn.rollback()
-                    report(conn, uid, name, "reauth")
-                except Exception:
-                    conn.rollback()
-                    report(conn, uid, name, "error")
-                conn.commit()
-            report(conn, uid, "worker", "ok")
-            conn.execute("DELETE FROM consent WHERE expires<=?", (store.now(),))
+        sync_account(uid, names)
 
 
 def serve(stop):
-    # Measure from the start of each pass. Never catch up by replaying missed intervals.
-    next_portal = next_providers = time.monotonic()
-    requested = True
-    while not stop.is_set():
-        if requested:
-            WAKE.clear()
-            if stop.is_set():
-                break
-        now = time.monotonic()
-        portal = requested or now >= next_portal
-        providers = requested or now >= next_providers
-        if portal:
-            next_portal = now + PORTAL_INTERVAL
-        if providers:
-            next_providers = now + INTERVAL
-        try:
-            cycle(portal=portal, providers=providers)
-        except Exception:
-            print("Cloud cycle failed. Check private storage.", flush=True)
-        requested = WAKE.wait(max(0, min(next_portal, next_providers) - time.monotonic()))
+    SCHEDULE.serve(stop, sync_account)

@@ -4,7 +4,7 @@ import json
 import re
 import shutil
 from datetime import datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import academic, store
 
@@ -175,6 +175,57 @@ def activities(m):
                   dates:e.querySelector('.activity-dates')?.innerText.trim()||''}))""")
 
 
+def course_ids(links):
+    out = []
+    for link in links:
+        url = urlsplit(link)
+        if url.scheme != "https" or url.netloc != urlsplit(MOODLE).netloc or url.path != "/course/view.php":
+            continue
+        ids = parse_qs(url.query, keep_blank_values=True).get("id", [])
+        if len(ids) == 1 and re.fullmatch(r"[1-9][0-9]{0,9}", ids[0]) and ids[0] not in out:
+            out.append(ids[0])
+    return out
+
+
+def enrolled_courses(home, linked):
+    """Use links displayed to this student. Never construct or probe an unlisted course ID."""
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+
+    if not home.url.startswith(MOODLE + "/my/"):
+        raise ValueError("unexpected dashboard")
+    nav = home.locator("a[href*='/course/view.php']:visible")
+    try:
+        nav.first.wait_for(timeout=6000)
+        home.wait_for_timeout(1300)
+    except BrowserTimeout:
+        pass
+    ids = course_ids(nav.evaluate_all("xs => xs.map(x => x.href)"))
+    initial = len(ids)
+    overview = False
+    if initial < linked:
+        # Some Moodle themes include only a subset in the dashboard navigation.
+        link = home.locator("a[href*='/my/courses.php']:visible")
+        if MOODLE + "/my/courses.php" in link.evaluate_all("xs => xs.map(x => x.href)"):
+            try:
+                rsp = home.goto(MOODLE + "/my/courses.php", wait_until="domcontentloaded")
+                if rsp and rsp.ok and home.url.split("?")[0] == MOODLE + "/my/courses.php":
+                    cards = home.locator("#region-main a[href*='/course/view.php']:visible")
+                    cards.first.wait_for(timeout=8500)
+                    added = course_ids(cards.evaluate_all("xs => xs.map(x => x.href)"))
+                    ids.extend(cid for cid in added if cid not in ids)
+                    overview = True
+            except BrowserTimeout:
+                pass
+    if not 1 <= len(ids) <= 70:
+        raise ValueError("unexpected course count")
+    return ids, dict(
+        portal_links=linked,
+        dashboard_courses=initial,
+        overview_checked=overview,
+        additional_courses=len(ids) - initial,
+    )
+
+
 def moodle(page):
     connect = page.get_by_role("button", name="moodle", exact=True)
     open_portal(page, "courses", connect)
@@ -185,20 +236,13 @@ def moodle(page):
         connect.click()
     home = popup.value
     home.wait_for_url(MOODLE + "/my/**", timeout=22000)
-    nav = home.locator("a[href*='/course/view.php']:visible")
-    nav.first.wait_for()
-    home.wait_for_timeout(1300)
-    ids = nav.evaluate_all(r"""xs=>[...new Set(xs.filter(x=>x.origin==='https://moodle.reidman.co.il'
-        &&x.pathname==='/course/view.php').map(x=>new URL(x.href).searchParams.get('id'))
-        .filter(id=>/^\d+$/.test(id)))]""")
-    if not 1 <= len(ids) <= 70:
-        raise ValueError("unexpected course count")
+    ids, metrics = enrolled_courses(home, linked)
     course = page.context.new_page()
     cards = []
     checked = 0
     for cid in ids:
         rsp = course.goto(MOODLE + "/course/view.php?id=" + cid, wait_until="domcontentloaded")
-        if not rsp or not rsp.ok or not course.url.startswith(MOODLE + "/course/view.php?"):
+        if not rsp or not rsp.ok or course_ids([course.url]) != [cid]:
             continue
         if not course.locator("#page-course-view-topics, #region-main, .course-content").count():
             continue
@@ -207,7 +251,7 @@ def moodle(page):
         course.wait_for_timeout(400)
     rows, missing, undated = academic.activities(cards)
     gap = max(len(ids), linked) - checked
-    return rows, missing + gap, dict(courses=checked, gap=gap, undated=undated)
+    return rows, missing + gap, dict(metrics, courses=checked, gap=gap, undated=undated)
 
 
 def scan(browser, session, full):

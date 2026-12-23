@@ -134,6 +134,7 @@ class Pilot(unittest.TestCase):
         first = preview()
         self.assertEqual(first["changes"][0]["action"], "create")
         self.assertFalse(self.a.get("/api/home").json()["events"])
+        self.assertEqual(self.a.get("/api/home").json()["changes"], [])
         preview(preview_key=first["preview_key"])
         self.assertEqual(preview()["changes"][0]["action"], "unchanged")
         self.assertEqual(preview(source="portal")["changes"][0]["action"], "review")
@@ -144,6 +145,9 @@ class Pilot(unittest.TestCase):
         home = self.a.get("/api/home").json()
         self.assertEqual(len(home["events"]), 1)
         self.assertEqual(home["events"][0]["revision"], 1)
+        self.assertEqual([r["action"] for r in home["changes"]], ["update", "create"])
+        self.assertEqual(home["changes"][0]["old_start"], home["changes"][1]["start"])
+        self.assertEqual(self.b.get("/api/home").json()["changes"], [])
         self.assertNotIn("not-persisted", str(home))
         self.assertFalse(self.b.get("/api/home").json()["events"])
 
@@ -186,6 +190,10 @@ class Pilot(unittest.TestCase):
         commit(ICAL.replace("SUMMARY:", "STATUS:CANCELLED\nSUMMARY:"))
         self.assertEqual(self.a.get("/api/home").json()["events"][0]["status"], "cancelled")
 
+        self.assertEqual(
+            [r["action"] for r in self.a.get("/api/home").json()["changes"]], ["cancel", "create"]
+        )
+
     def test_january_and_point_deadline(self):
         content = ICAL.replace("20310702", "20310102").replace("DTEND:20310102T070000Z\n", "")
         preview = self.a.post("/api/import", json={**UPLOAD, "content": content}).json()
@@ -196,3 +204,73 @@ class Pilot(unittest.TestCase):
         self.assertEqual(self.a.post("/api/drafts", json={**DRAFT, "body": "a" * 530000}).status_code, 413)
         self.assertEqual(self.a.post("/api/drafts", json=DRAFT, headers={"x-companion": ""}).status_code, 403)
         self.assertIn("no-store", self.a.get("/api/home").headers["cache-control"])
+
+    def test_tracking_is_local_owned_and_requires_reference(self):
+        key = self.a.post("/api/drafts", json=DRAFT).json()["id"]
+        track = "/api/drafts/" + key + "/tracking"
+        payload = dict(reference="sample", state="submitted")
+        self.assertEqual(self.b.post(track, json=payload).status_code, 404)
+        for invalid in (dict(payload, reference=" "), dict(payload, state="unknown")):
+            self.assertEqual(self.a.post(track, json=invalid).status_code, 422)
+        for state in ("submitted", "answered", "closed"):
+            self.assertEqual(self.a.post(track, json=dict(payload, state=state)).status_code, 200)
+            (draft,) = self.a.get("/api/home").json()["drafts"]
+            self.assertEqual((draft["state"], draft["reference"]), (state, "sample"))
+        edit = "/api/drafts?draft_id=" + key
+        self.assertEqual(self.a.post(edit, json=DRAFT).status_code, 404)
+        self.assertEqual(self.b.delete(track).status_code, 404)
+        self.assertEqual(self.a.delete(track).status_code, 200)
+        self.assertEqual(self.a.post(edit, json=DRAFT).status_code, 200)
+        self.a.post(track, json=payload)
+        self.a.delete("/api/drafts/" + key)
+        with store.db() as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM ticket").fetchone())
+
+    def test_agent_scope_cannot_be_broadened_and_expiry_is_enforced(self):
+        self.a.post("/api/events", json=EVENT)
+        for day in (3, 4, 5):
+            other = dict(
+                EVENT,
+                kind="exam",
+                title="Sample",
+                start=EVENT["start"].replace("-02T", f"-0{day}T"),
+                end=EVENT["end"].replace("-02T", f"-0{day}T"),
+            )
+            key = self.a.post("/api/events", json=other).json()["id"]
+        self.a.post("/api/events/" + key + "/cancel", json={})
+        options = dict(category="exam", label="Exam helper", minutes=15)
+        for invalid in (dict(options, category="write"), dict(options, minutes=20)):
+            self.assertEqual(self.a.post("/api/grants", json=invalid).status_code, 422)
+        result = self.a.post("/api/grants", json=options).json()
+        self.assertEqual(result["expires_in"], 900)
+        headers = {"authorization": "Bearer " + result["token"]}
+
+        def read(**params):
+            return self.b.get("/api/agent/schedule", headers=headers, params=params)
+
+        self.assertEqual(read(kind="lesson").status_code, 403)
+        self.assertEqual(read(limit=0).status_code, 422)
+        self.assertEqual(read(start="2031-07-04", through="2031-07-01").status_code, 422)
+        reply = read(limit=1, upcoming=True).json()
+        self.assertEqual((reply["scope"], reply["count"], len(reply["events"])), ("exam", 2, 1))
+        self.assertNotIn(EVENT["title"], str(reply))
+        self.assertNotIn(EVENT["location"], str(reply))
+        self.assertNotIn(options["label"], str(reply))
+        self.assertNotIn("changes", reply)
+        self.assertEqual(read(start="2031-07-04", through="2031-07-04").json()["count"], 1)
+        self.assertEqual(read().json()["count"], 3)
+        self.assertFalse(self.b.get("/api/home").json()["grants"])
+        self.assertEqual(self.a.get("/api/home").json()["grants"][0]["label"], options["label"])
+        with patch("app.store.now", return_value=store.now() + 901):
+            self.assertEqual(read().status_code, 401)
+
+    def test_removing_account_clears_records(self):
+        self.a.post("/api/grants", json={"label": "sample"})
+        key = self.a.post("/api/drafts", json=DRAFT).json()["id"]
+        self.a.post("/api/drafts/" + key + "/tracking", json=dict(reference="sample", state="closed"))
+        preview = self.a.post("/api/import", json=UPLOAD).json()
+        self.a.post("/api/import", json=dict(UPLOAD, preview_key=preview["preview_key"]))
+        with store.db() as c:
+            c.execute("DELETE FROM account WHERE id=?", (self.uid,))
+            for table in ("ticket", "agent_policy", "event_change"):
+                self.assertEqual(c.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)

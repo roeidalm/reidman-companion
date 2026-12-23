@@ -29,6 +29,19 @@ CREATE TABLE IF NOT EXISTS draft(
  account TEXT NOT NULL REFERENCES account ON DELETE CASCADE,
  id TEXT NOT NULL, category TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
  updated INTEGER NOT NULL, PRIMARY KEY(account,id));
+CREATE TABLE IF NOT EXISTS ticket(
+ account TEXT NOT NULL, id TEXT NOT NULL, reference TEXT NOT NULL, state TEXT NOT NULL,
+ updated INTEGER NOT NULL, PRIMARY KEY(account,id),
+ FOREIGN KEY(account,id) REFERENCES draft ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS agent_policy(
+ digest TEXT PRIMARY KEY REFERENCES grant_key ON DELETE CASCADE,
+ label TEXT NOT NULL, category TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS event_change(
+ seq INTEGER PRIMARY KEY, account TEXT NOT NULL, id TEXT NOT NULL, seen INTEGER NOT NULL,
+ action TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,
+ old_start TEXT, old_end TEXT, moved INTEGER NOT NULL, renamed INTEGER NOT NULL,
+ FOREIGN KEY(account,id) REFERENCES event ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS change_history ON event_change(account,seq);
 """
 
 
@@ -113,6 +126,51 @@ def events(conn, uid):
         for row in conn.execute(
             """SELECT id,kind,title,start,end,location,source,status,revision FROM event
            WHERE account=? ORDER BY start,id""",
+            (uid,),
+        )
+    ]
+
+
+def record_change(conn, uid, old, row):
+    """Record only accepted source updates, in the same transaction as the event."""
+    if old and all(old[k] == row[k] for k in ("start", "end", "location", "title", "status", "kind")):
+        return
+    action = (
+        "create"
+        if not old
+        else "cancel"
+        if row["status"] == "cancelled"
+        else ("restore" if old["status"] == "cancelled" else "update")
+    )
+    conn.execute(
+        """INSERT INTO event_change(account,id,seen,action,start,end,old_start,old_end,moved,renamed)
+        VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (
+            uid,
+            row["id"],
+            now(),
+            action,
+            row["start"],
+            row["end"],
+            old and old["start"],
+            old and old["end"],
+            bool(old and old["location"] != row["location"]),
+            bool(old and old["title"] != row["title"]),
+        ),
+    )
+    conn.execute(
+        """DELETE FROM event_change WHERE account=? AND seq <=
+        (SELECT seq FROM event_change WHERE account=? ORDER BY seq DESC LIMIT 1 OFFSET 100)""",
+        (uid, uid),
+    )
+
+
+def changes(conn, uid):
+    return [
+        dict(r)
+        for r in conn.execute(
+            """SELECT id,seen,action,start,end,old_start,old_end,moved,renamed
+            FROM event_change WHERE account=? ORDER BY seq DESC LIMIT 30""",
             (uid,),
         )
     ]

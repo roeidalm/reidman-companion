@@ -1,7 +1,6 @@
 import json
 import os
 import tempfile
-import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -28,63 +27,6 @@ DTEND:20320518T090000Z
 STATUS:CONFIRMED
 END:VEVENT
 END:VCALENDAR"""
-
-
-class Scheduler(unittest.TestCase):
-    def test_separate_clocks_and_no_scan_time_drift(self):
-        elapsed = 0
-        calls = []
-        stop = threading.Event()
-
-        def run(*, portal, providers):
-            nonlocal elapsed
-            calls.append((elapsed, portal, providers))
-            elapsed += 15
-
-        def wait(seconds):
-            nonlocal elapsed
-            elapsed += seconds
-            if elapsed > 3600 or len(calls) > 6:
-                stop.set()
-            return False
-
-        with (
-            patch.object(cloud.time, "monotonic", side_effect=lambda: elapsed),
-            patch.object(cloud, "cycle", side_effect=run),
-            patch.object(cloud.WAKE, "wait", side_effect=wait),
-        ):
-            cloud.serve(stop)
-        self.assertEqual(
-            calls,
-            [
-                (0, True, True),
-                (1200, True, False),
-                (1800, False, True),
-                (2400, True, False),
-                (3600, True, True),
-            ],
-        )
-
-    def test_manual_request_checks_all_sources_and_stop_does_not_trigger_a_scan(self):
-        stop = threading.Event()
-        waits = []
-
-        def wait(seconds):
-            waits.append(seconds)
-            if len(waits) == 2:
-                stop.set()
-            return True
-
-        with (
-            patch.object(cloud.time, "monotonic", return_value=100),
-            patch.object(cloud, "cycle") as run,
-            patch.object(cloud.WAKE, "wait", side_effect=wait),
-        ):
-            cloud.serve(stop)
-        self.assertEqual(waits, [1200, 1200])
-        self.assertEqual(run.call_count, 2)
-        for call in run.call_args_list:
-            self.assertEqual(call.kwargs, dict(portal=True, providers=True))
 
 
 class Worker(unittest.TestCase):

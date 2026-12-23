@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from icalendar import Calendar
 
-from .store import TZ, digest
+from .store import TZ, digest, record_change
 
 
 def local(value):
@@ -108,6 +108,7 @@ def apply(conn, uid, rows, commit):
                    status=excluded.status,revision=event.revision+1""",
                     dict(row, account=uid),
                 )
+                record_change(conn, uid, old, row)
             if old:
                 existing.remove(old)
             existing.append(row)

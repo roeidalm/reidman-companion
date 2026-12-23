@@ -662,3 +662,35 @@ summary {
 .event .info {
   min-width: 0;
 }
+.changes {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.changes li {
+  padding: 14px 0;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--rule);
+}
+.changes li:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.changes .tag {
+  margin-inline-end: 6px;
+}
+.changes .cancel .tag {
+  background: #fce8e4;
+  color: #922d22;
+}
+.changes .update .tag {
+  background: var(--sand);
+  color: #774912;
+}
+.changes small {
+  display: block;
+}
+#grant + .list button {
+  width: auto;
+  flex-shrink: 0;
+}

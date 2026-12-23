@@ -158,6 +158,7 @@ def receive(conn, uid, item):
         conn.execute("INSERT OR REPLACE INTO sync_cancellation VALUES(?,?,?)", (uid, eid, version))
     else:
         conn.execute("DELETE FROM sync_cancellation WHERE account=? AND id=?", (uid, eid))
+    store.record_change(conn, uid, old, row)
     return "accepted"
 
 

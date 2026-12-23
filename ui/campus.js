@@ -114,6 +114,25 @@ function welcome() {
     <small>יש להזין רק קוד שנוצר עבור עלה. אין להזין תעודת זהות או סיסמה של המכללה.</small>
     <button>כניסה</button>${canDemo ? '<button type="button" data-action="demo" class="secondary">סיור עם נתוני הדגמה</button>' : ""}</form></div>`;
 }
+function changeLog() {
+  const changes = state.changes || [];
+  if (!changes.length) return "";
+  const action = { create: "נוסף", update: "עודכן", cancel: "בוטל", restore: "הוחזר" };
+  const slot = (a, b) => `<bdi>${a.slice(0, 10)} · ${time(a)}${a === b ? "" : "–" + time(b)}</bdi>`;
+  const items = changes.map((change) => {
+    const e = state.events.find((event) => event.id === change.id);
+    if (!e) return "";
+    const { start, end, old_start, old_end } = change;
+    const previous = old_start && (old_start !== start || old_end !== end)
+      ? `<small>קודם לכן ${slot(old_start, old_end)}</small>` : "";
+    return `<li class="${change.action}"><span class="tag">${action[change.action]}</span>
+      <strong>${esc(e.title)}</strong><div>${slot(start, end)}</div>${previous}
+      ${change.moved ? "<small>המיקום השתנה</small>" : ""}${change.renamed ? "<small>שם האירוע השתנה</small>" : ""}
+      <small>נקלט ב־${israelTime(change.seen)} · ${sources[e.source]}</small></li>`;
+  });
+  return `<section class="panel"><h2>מה השתנה בלוח</h2><ol class="changes">${items.slice(0, 3).join("")}</ol>
+    ${items.length > 3 ? `<details><summary>עוד ${items.length - 3} שינויים</summary><ol class="changes">${items.slice(3).join("")}</ol></details>` : ""}</section>`;
+}
 function week() {
   const current = nowEvents(),
     start = shift(selected, -dayOf(selected).getUTCDay());
@@ -130,7 +149,8 @@ function week() {
       .join("")}</span></button>`;
   }).join("");
   main.innerHTML = `<div class="between intro"><div><h1>לוח הלימודים שלי</h1><p>${state.demo ? "נתונים לדוגמה בלבד. יציאה תמחק את השינויים." : calendarNotice()}</p></div>
- <div class="actions">${current.length ? '<a class="action secondary" href="/api/calendar.ics" download>↓ ייצוא ליומן</a>' : ""}
+ <div class="actions">${state.cloud?.portal && !["reauth", "otp", "waiting"].includes(state.cloud.portal.status) ? '<button class="secondary" data-action="portal-check">עדכון מהפורטל</button>' : ""}
+ ${current.length ? '<a class="action secondary" href="/api/calendar.ics" download>↓ ייצוא ליומן</a>' : ""}
  <button data-action="add">＋ הוספת אירוע</button></div></div>
  <div class="layout"><section class="panel">
  <div class="between"><h2>${fmt(selected, { month: "long", year: "numeric" })}</h2><div class="date">
@@ -158,6 +178,7 @@ function week() {
  <p>${esc(exam.location)}</p>${calendarAction(exam)}</section>`
      : ""
  }
+ ${changeLog()}
  <section class="panel"><h2>גישה מהירה</h2><div class="list">
  <a href="#drafts">פנייה למכללה <span>←</span></a>
  ${external("פורטל הסטודנטים", portal)}${external("Moodle", moodle)}
@@ -165,11 +186,25 @@ function week() {
  </aside></div><details><summary>כל המועדים בלוח</summary>
  <div class="list">${current.map((e) => `<button data-day="${e.start.slice(0, 10)}">${esc(e.title)} · ${kinds[e.kind]} <bdi>${e.start.slice(0, 10)} · ${time(e.start)}</bdi></button>`).join("") || "אין אירועים"}</div></details>`;
 }
+const ticketStates = { submitted: "ממתינה למענה", answered: "התקבל מענה", closed: "נסגרה" };
+function tracking(draft) {
+  if (!draft) return "";
+  return `<form id="tracking" data-id="${draft.id}" class="panel stack">
+    <h2>מעקב אישי</h2>
+    <p>לאחר השליחה באתר המכללה אפשר לשמור כאן אסמכתה ולעדכן את המצב ידנית. אין בדיקה אוטומטית מול המכללה.</p>
+    <label>אסמכתה מהמכללה<input required maxlength="64" name="reference" autocomplete="off" value="${esc(draft.reference || "")}"></label>
+    <label>מצב הפנייה<select name="state">${Object.entries(ticketStates).map(([key, label]) =>
+      `<option value="${key}" ${draft.state === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+    ${draft.tracked_at ? `<small>עודכן ידנית ב־${israelTime(draft.tracked_at)}</small>` : ""}
+    <div class="actions"><button>שמירת מעקב</button>
+    ${draft.state ? '<button class="plain" type="button" data-action="untrack">חזרה לטיוטה</button>' : ""}</div>
+    </form>`;
+}
 function draftPanel(id) {
   const draft = state.drafts.find((d) => d.id === id);
   main.innerHTML = `<h1>פניות למכללה</h1><p>הטיוטה נשארת כאן. אפשר להעתיק את הנוסח ולהשלים את השליחה בטופס הרשמי.</p>
- <div class="layout"><form id="draft" data-id="${id || ""}" class="panel stack">
- <h2>${draft ? "עריכת טיוטה" : "פנייה חדשה"}</h2>
+ <div class="layout"><div class="stack"><form id="draft" data-id="${id || ""}" class="panel stack">
+ <h2>${draft?.state ? "נוסח הפנייה" : draft ? "עריכת טיוטה" : "פנייה חדשה"}</h2>
  <label>תחום<select name="category">${Object.entries(state.topics)
    .map(([key, [label]]) => `<option value="${esc(key)}">${esc(label)}</option>`)
    .join("")}</select></label>
@@ -177,12 +212,12 @@ function draftPanel(id) {
  <label>נושא<input name="subject" required maxlength="120" value="${esc(draft?.subject || "")}"></label>
  <label>תוכן הפנייה<textarea name="body" required maxlength="3000" rows="5">${esc(draft?.body || "")}</textarea></label>
  <small>בגרסת הניסוי אין לכלול שמות, מספרי זהות או מידע אישי.</small>
- <div class="actions"><button>שמירת טיוטה</button>
+ <div class="actions"><button ${draft?.state ? "hidden disabled" : ""}>שמירת טיוטה</button>
  <button type="button" class="secondary" data-action="copy">העתקת נוסח</button>
  ${draft ? `<button type="button" class="plain danger" data-remove="${id}">מחיקה</button>` : ""}</div>
- ${external("פתיחת טופס הפניות של המכללה", help)}</form>
- <section class="panel"><div class="between"><h2>טיוטות</h2><button class="plain" data-action="new">＋ חדשה</button></div>
- <div class="list">${state.drafts.map((d) => `<button data-draft="${d.id}">${esc(d.subject)} <span>←</span></button>`).join("") || "אין עדיין טיוטות"}</div></section></div>`;
+ ${external("פתיחת טופס הפניות של המכללה", help)}</form>${tracking(draft)}</div>
+ <section class="panel"><div class="between"><h2>הפניות שלי</h2><button class="plain" data-action="new">＋ חדשה</button></div>
+ <div class="list">${state.drafts.map((d) => `<button data-draft="${d.id}"><span>${esc(d.subject)}</span> <small>${ticketStates[d.state] || "טיוטה"}</small></button>`).join("") || "אין עדיין טיוטות"}</div></section></div>`;
   const { category, sub } = $("#draft").elements;
   const [key, choice] = (draft?.category || "academic").split(":");
   if (Object.hasOwn(state.topics, key)) category.value = key;
@@ -195,6 +230,14 @@ function draftPanel(id) {
   refreshChoices();
   if (choice) sub.value = choice;
   category.onchange = refreshChoices;
+  if (draft?.state) {
+    for (const el of document.querySelectorAll("#draft select, #draft input, #draft textarea")) el.disabled = true;
+  }
+  if (draft && !draft.state) {
+    $("#draft").oninput = () => {
+      $("#tracking").hidden = true;
+    };
+  }
 }
 function services() {
   const student = "https://students.reidman.co.il/Portals/student/";
@@ -265,14 +308,16 @@ function connectionStatus(c) {
   ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
   ${line("פורטל הסטודנטים", "portal")}${line("פעילויות בקורסי Moodle דרך הפורטל", "courses")}
   ${c.portal?.last_success ? `<small>עדכון מוצלח אחרון מהפורטל ב־${israelTime(c.portal.last_success)}</small>` : ""}
+  ${c.portal?.next_check ? `<small>בדיקת הפורטל הבאה מתוכננת ל־${israelTime(c.portal.next_check)}</small>` : ""}
   ${coverage.full_checked ? `<p>בבדיקה המלאה ב־${new Date(coverage.full_checked*1000).toLocaleString("he-IL",{timeZone:zone})} נמצאו ${coverage.full_lessons} שיעורים ב־${coverage.full_weeks} שבועות. נבדקו ${coverage.courses} קורסי Moodle ונמצאו ${coverage.deadlines} מועדי סגירה או הגשה.</p>` : ""}
-  ${coverage.gap ? `<p>מספר הקורסים המקושרים בפורטל שלא אומתו ב־Moodle הוא ${coverage.gap}. כדאי לבדוק אותם במקור.</p>` : ""}`;
+  ${coverage.undated ? `<small>${coverage.undated} פעילויות ללא מועד גלוי בכרטיס הקורס לא נוספו ליומן.</small>` : ""}
+  ${coverage.gap ? `<p>נמצא פער של ${coverage.gap} בין מספר הקישורים לקורסים ובין הקורסים שנקראו. ייתכנו קישורים כפולים או קורסים חסרים.</p>` : ""}`;
 }
 function connections() {
   const c = state.cloud;
   if (!c) return "";
   return `<section class="panel stack"><h2>סנכרון בענן</h2>
-  <p>הפורטל נבדק כל 20 דקות. Google Calendar ומנוי Moodle נבדקים כל 30 דקות. כשמזוהה שינוי מאומת בפורטל, היומן מתעדכן באותו סבב.</p>
+  <p>בדיקת הפורטל מתוכננת כל 20 דקות. בדיקה ידנית מוצלחת מתחילה את הספירה מחדש. פתיחת הלוח השמור אינה משנה את התזמון. Google Calendar ומנוי Moodle נבדקים כל 30 דקות. שינוי מאומת נשלח ל־Google באותו סבב.</p>
   <div class="stack" id="connection-status" aria-live="polite">${connectionStatus(c)}</div>
   <p>נתוני האפליקציה במכשיר אינם נקראים ישירות. אין צורך להעתיק שוב ליומן שיעורים שכבר מסונכרנים מהפורטל.</p>
   <p>אירועים שמסונכרנים ליומן Google מקבלים את ברירת המחדל של היומן. מי שיש לו הרשאה לצפות בפרטי האירועים ביומן יוכל לראות גם את פרטי הלימודים.</p>
@@ -287,6 +332,19 @@ function connections() {
   <label>קישור לייצוא לוח השנה<input type="password" dir="ltr" autocomplete="off" name="url" maxlength="2048" required></label>
   ${kindsList(true)}<button>שמירה והפעלת סנכרון</button></form></details></section>`;
 }
+const scopes = { all: "כל הלוח", lesson: "שיעורים בלבד", exam: "מבחנים בלבד", deadline: "הגשות בלבד" };
+function agentSettings() {
+  return `<section class="panel stack"><h2>סוכנים אישיים</h2>
+    <p>הסוכן יוכל לקרוא שם, סוג, שעות ומצב של אירועים בתחום שבחרת ומידע על עדכניות הסנכרון. מיקום, פניות ופרטי הכניסה נשארים חסויים.</p>
+    <form id="grant" class="stack"><label>שם הסוכן<input name="label" maxlength="40" required autocomplete="off"></label>
+    <label>מה הסוכן יוכל לקרוא<select name="category">${Object.entries(scopes).map(([key, label]) =>
+        `<option value="${key}">${label}</option>`).join("")}</select></label>
+    <label>תוקף ההרשאה<select name="minutes"><option value="15">רבע שעה</option>
+      <option value="60" selected>שעה</option><option value="1440">יממה</option></select></label>
+    <button>יצירת הרשאה לקריאה</button></form>
+    <div class="list">${state.grants.map((g) => `<div class="item"><span><b>${esc(g.label || g.id.slice(0, 6))}</b> · ${scopes[g.category]}<br>
+      <small>עד ${israelTime(g.expires)}</small></span><button type="button" class="plain" data-revoke="${g.id}">ביטול</button></div>`).join("") || "אין הרשאות פעילות"}</div></section>`;
+}
 function connect() {
   main.innerHTML = `<h1>חיבורים</h1><p>${calendarNotice()} ההזדהות למכללה מתבצעת באתרים הרשמיים.</p>
  ${connections()}<div class="layout"><section class="panel stack"><h2>ייבוא קובץ יומן</h2>
@@ -300,9 +358,7 @@ function connect() {
  <small>הקובץ יישלח לשרת לפענוח. בסביבת פיתוח משתמשים רק בקבצי הדגמה.</small>
  <button>תצוגה מקדימה</button></form>`
  }
- </section><section class="panel stack"><h2>סוכנים אישיים</h2><p>הרשאה לשעה לקריאת שמות האירועים, הסוג, השעות והסטטוס בלוח הנוכחי בלבד. אין גישה למיקום או לטיוטות.</p>
- <button data-action="grant">יצירת הרשאה לקריאה</button>
- <div class="list">${state.grants.map((g) => `<div class="item"><span>${g.id.slice(0, 6)} · עד ${new Date(g.expires * 1000).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })}</span><button class="plain" data-revoke="${g.id}">ביטול</button></div>`).join("") || "אין הרשאות פעילות"}</div></section></div>`;
+ </section>${agentSettings()}</div>`;
 }
 function render() {
   showPortalAlert(state?.cloud);
@@ -357,7 +413,7 @@ async function handleButton(b) {
     return;
   }
   if (d.remove) {
-    if (confirm("למחוק את הטיוטה?")) {
+    if (confirm("למחוק את הפנייה והמעקב האישי מכאן? הפנייה במכללה לא תושפע.")) {
       await api("drafts/" + d.remove, {}, "DELETE");
       await refresh();
     }
@@ -397,10 +453,13 @@ async function handleButton(b) {
         await refresh();
       }
       break;
-    case "check":
-      await api("calendar/check", {});
-      notify("הבקשה נשלחה. זמני הבדיקות יתעדכנו בסיום.");
+    case "portal-check":
+    case "check": {
+      const result = await api("calendar/check" + (d.action === "portal-check" ? "?portal_only=true" : ""), {});
+      lastStatusCheck = 0;
+      notify(result.queued ? "הבקשה נשלחה. זמני הבדיקות יתעדכנו בסיום." : "הבדיקה כבר מתבצעת.");
       break;
+    }
     case "demo":
       await api("demo", {});
       selected = today();
@@ -416,11 +475,12 @@ async function handleButton(b) {
       notify("הנוסח הועתק. השליחה נעשית באתר המכללה.");
       break;
     }
-    case "grant": {
-      const result = await api("grants", {});
-      await refresh();
-      show(`<div class="stack"><h2>הרשאה לקריאה למשך שעה</h2><p>יש להעביר את הערך רק למאגר הסודות של הסוכן. הוא יוצג כאן פעם אחת בלבד.</p>
-    <input aria-label="קוד גישה חד־פעמי להצגה" readonly dir="ltr" value="${esc(result.token)}"></div>`);
+    case "untrack": {
+      const id = $("#tracking").dataset.id;
+      if (!confirm("למחוק את האסמכתה והמעקב האישי ולחזור לעריכה?")) break;
+      await api("drafts/" + id + "/tracking", null, "DELETE");
+      state = await api("home");
+      draftPanel(id);
       break;
     }
     case "add":
@@ -506,6 +566,22 @@ document.addEventListener("submit", async (ev) => {
         await refresh();
         break;
       }
+      case "grant": {
+        const result = await api("grants", { ...values, minutes: Number(values.minutes) });
+        await refresh();
+        show(`<div class="stack"><h2>הרשאה לקריאה · ${scopes[values.category]}</h2>
+         <p>הקוד יוצג פעם אחת. יש להעביר אותו ישירות למאגר הסודות של הסוכן.</p>
+         <input aria-label="קוד גישה חד־פעמי להצגה" readonly dir="ltr" value="${esc(result.token)}"></div>`);
+        break;
+      }
+      case "tracking": {
+        const id = form.dataset.id;
+        await api("drafts/" + id + "/tracking", values);
+        state = await api("home");
+        draftPanel(id);
+        notify("המעקב האישי עודכן.");
+        break;
+      }
       case "draft": {
         if (values.sub) values.category += ":" + values.sub;
         delete values.sub;
@@ -562,7 +638,14 @@ setInterval(async () => {
     if (current !== state || panel !== $("#connection-status") || !next) return;
     if (next.challenge && state.cloud.challenge && next.challenge_until === state.cloud.challenge_until) return;
     if (JSON.stringify(state.cloud) !== JSON.stringify(next)) {
-      state.cloud = next;
+      if (next.worker?.checked !== current.cloud.worker?.checked) {
+        const updated = await api("home");
+        if (current !== state || panel !== $("#connection-status")) return;
+        state = updated;
+        if ($(".weekbar") && !dialog.open) week();
+      } else {
+        state.cloud = next;
+      }
       showPortalAlert(next);
       if (panel) panel.innerHTML = connectionStatus(next);
     }
