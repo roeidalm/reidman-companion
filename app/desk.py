@@ -7,7 +7,8 @@ from urllib.parse import urlsplit
 from . import campus
 from .topics import TOPICS
 
-FORM = "https://land.reidman.co.il/service-ticket/?source=12"
+FORM_SOURCE = "6"
+FORM = f"https://land.reidman.co.il/service-ticket/?source={FORM_SOURCE}"
 POLICY = "https://lp.reidman.co.il/privacypolicy"
 ORIGIN = "https://land.reidman.co.il"
 IDENTITY = ("firstName", "lastName", "email", "phone", "idNumber")
@@ -149,6 +150,17 @@ def check_form(page):
         raise FormChanged()
     if not origin_ok(form.evaluate("f=>f.action")) or form.evaluate("f=>f.method") != "post":
         raise FormChanged()
+    # The student app opens this public WebView. Its source is part of the
+    # submitted form, so a stale page or duplicate field must stop the send.
+    if not form.evaluate(
+        """(f, expected) => {
+        const fields = [...f.elements].filter(e => e.name === 'form_fields[source]');
+        return fields.length === 1 && fields[0].type === 'hidden'
+            && !fields[0].matches(':disabled') && fields[0].value === expected;
+    }""",
+        FORM_SOURCE,
+    ):
+        raise FormChanged()
     if page.get_by_text(
         re.compile(r"A problem was detected|בעיה בטופס|שגיאה בטופס", re.I)
     ).first.is_visible():
@@ -205,6 +217,7 @@ def inspect_form(page, category):
             )
         )
     return dict(
+        url=FORM,
         topic=pair[0],
         reason=pair[1],
         campuses=choices(page, "campus"),
@@ -244,6 +257,16 @@ def fill(page, model, contact, description):
     for key in IDENTITY:
         if field(page, key).input_value() != contact[key]:
             raise FormChanged()
+    for spec in model["extras"]:
+        key = spec["key"]
+        value = contact["extras"].get(key)
+        if value:
+            loc = field(page, key)
+            actual = (
+                loc.evaluate("e=>e.selectedOptions[0]?.text.trim()") if spec["options"] else loc.input_value()
+            )
+            if actual != value:
+                raise FormChanged()
 
 
 REF = re.compile(

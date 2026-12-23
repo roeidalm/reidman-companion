@@ -196,6 +196,60 @@ class Service(unittest.TestCase):
         self.assertEqual(tickets.status_label("סטטוס: בטיפול"), "processing")
         self.assertIsNone(tickets.status_label("הבקשה טרם נסגרה"))
 
+    def test_external_reply_only_on_owned_ticket_keeps_verified_reference(self):
+        path = self.path + "/reply"
+        reply = dict(channel="email", state="answered", reference="ABC-4242", body="Sample email reply")
+        self.assertEqual(self.user.post(path, json=reply).status_code, 409)
+        self.send()
+        self.assertTrue(self.saved()["auto_tracking"])
+        self.assertEqual(self.other.post(path, json=reply).status_code, 404)
+        self.assertEqual(self.user.post(path, json=dict(reply, reference="")).status_code, 409)
+        for invalid in ({"channel": "portal"}, {"body": "מספר פנייה REF-4567"}, {"body": "  "}):
+            self.assertEqual(self.user.post(path, json=reply | invalid).status_code, 422)
+        self.assertFalse(self.saved()["history"])
+        for _ in range(2):
+            self.assertEqual(self.user.post(path, json=reply).status_code, 200)
+        row = self.saved()
+        self.assertEqual((row["state"], row["reference"]), ("answered", "ABC-4242"))
+        self.assertEqual(len(row["history"]), 1)
+        self.assertEqual(row["history"][0]["source"], "manual-email")
+        self.assertEqual(row["history"][0]["body"], reply["body"])
+        with store.db() as db:
+            encrypted = db.execute("SELECT payload FROM ticket_update").fetchone()[0]
+            self.assertNotIn(reply["body"].encode(), encrypted)
+        self.assertEqual(
+            self.user.post(path, json=dict(reply, state="closed", channel="phone")).status_code, 200
+        )
+        self.assertFalse(self.saved()["auto_tracking"])
+        self.assertEqual(self.send().status_code, 409)
+        self.click.assert_called_once()
+
+    def test_reply_before_receipt_survives_linking_but_not_reassignment(self):
+        self.click.return_value = ""
+        self.send()
+        reply = dict(channel="app", state="answered", reference="", body="Example from the student app")
+        self.assertEqual(self.user.post(self.path + "/reply", json=reply).status_code, 200)
+        self.assertFalse(self.saved()["auto_tracking"])
+        path = self.path + "/tracking"
+        tracking = dict(reference="APP-4567", state="answered")
+        for ref in ("APP-4567", "app-4567"):
+            self.assertEqual(self.user.post(path, json=dict(tracking, reference=ref)).status_code, 200)
+        self.assertTrue(self.saved()["auto_tracking"])
+        self.assertEqual(self.user.post(path, json=dict(tracking, reference="OTH-5678")).status_code, 409)
+        self.assertEqual(self.saved()["history"][0]["body"], reply["body"])
+        self.assertEqual(self.user.post(self.path + "/reply", json=reply).status_code, 409)
+        self.assertEqual(self.user.delete(path).status_code, 200)
+        self.assertFalse(self.saved()["history"])
+        self.assertEqual(self.send().status_code, 409)
+
+    def test_portal_check_is_only_advertised_for_trackable_numbers(self):
+        path = self.path + "/tracking"
+        for ref, active in (("sample", False), ("123", True), ("CASE-4321", True)):
+            self.assertEqual(
+                self.user.post(path, json=dict(reference=ref, state="processing")).status_code, 200
+            )
+            self.assertEqual(self.saved()["auto_tracking"], active)
+
     def test_restricted_and_supported_categories(self):
         self.assertIsNone(desk.labels("shop"))
         self.assertIsNone(desk.labels("support:איפוס סיסמה"))

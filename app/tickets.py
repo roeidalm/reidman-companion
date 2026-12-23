@@ -69,6 +69,7 @@ def clear(uid, row):
 
 
 def listing(conn, uid):
+    active = set(targets(conn, uid).values())
     rows = conn.execute(
         """SELECT d.id,d.category,d.subject,d.body,t.reference,t.state,t.updated AS tracked_at,
         a.result AS delivery,a.started AS attempted
@@ -79,6 +80,7 @@ def listing(conn, uid):
     entries = {}
     for row in rows:
         item = clear(uid, row)
+        item["auto_tracking"] = item["id"] in active
         item["can_prepare"] = bool(desk.labels(item["category"])) and not (item["delivery"] or item["state"])
         item["history"] = []
         entries[item["id"]] = item
@@ -90,7 +92,10 @@ def listing(conn, uid):
         key = r["id"]
         if key in entries and len(entries[key]["history"]) < 30:
             incoming = reveal(uid, key, "update", r["payload"])
-            if incoming["reference"] == entries[key]["reference"]:
+            # A personally recorded reply can predate the college's receipt.
+            if incoming["reference"] == entries[key]["reference"] or (
+                not incoming["reference"] and r["source"].startswith("manual-")
+            ):
                 entries[key]["history"].append(dict(incoming, source=r["source"], seen=r["seen"]))
     return list(entries.values())
 
@@ -205,14 +210,12 @@ def deliver(conn, uid, key, payload):
 
 def targets(conn, uid):
     found = [
-        (key, ref.upper())
-        for key, ref in conn.execute(
-            "SELECT id,reference FROM ticket WHERE account=? AND state!='closed'", (uid,)
-        )
+        (key, ref.upper(), state)
+        for key, ref, state in conn.execute("SELECT id,reference,state FROM ticket WHERE account=?", (uid,))
         if MATCH.fullmatch(ref) and any(c.isdigit() for c in ref)
     ]
-    counts = Counter(ref for _, ref in found)
-    return {ref: key for key, ref in found if counts[ref] == 1}
+    counts = Counter(ref for _, ref, _ in found)
+    return {ref: key for key, ref, state in found if counts[ref] == 1 and state != "closed"}
 
 
 def match(text, wanted):
@@ -260,31 +263,39 @@ def messages(page, wanted):
     empty = page.get_by_text(re.compile("^(אין הודעות|לא נמצאו נתונים|לא קיימות הודעות)"))
     titles.first.or_(empty).first.wait_for(timeout=7000)
     results = []
-    for i, title in enumerate(titles.all_inner_texts()[:100]):
+    subjects = titles.all_inner_texts()[:100]
+    counts = Counter(title.strip() for title in subjects)
+    for i, title in enumerate(subjects):
         ref = match(title, wanted)
         if not ref:
             continue
-        # Never click an unrelated notification. The reading pane must confirm
-        # the same subject and a changed body before a reply can be attributed.
+        # Multiple replies to one request can have identical subjects. Open
+        # each match and only accept a different subject once its body changes.
         view = page.locator(".messages .view")
         body = view.locator(".body")
         before = body.inner_text() if body.count() else ""
         selected = view.locator(".title")
-        if not selected.count() or selected.inner_text().strip() != title.strip():
+        same = selected.count() and selected.inner_text().strip() == title.strip()
+        if not same or counts[title.strip()] > 1:
             if titles.nth(i).inner_text() != title:
                 continue
             titles.nth(i).click()
             page.wait_for_timeout(600)
-            if body.inner_text() == before:
+            campus.check_session(page)
+            if not same and body.inner_text() == before:
                 continue
         if selected.inner_text().strip() != title.strip():
             continue
         text = body.inner_text().strip()
         if text and not (desk.refs(text) - {ref}):
             state = status_label(text)
-            if not state and re.search(r"נענתה|תשובה ל|מענה ל|התקבל מענה", title):
+            if not state and re.search(
+                r"^(?:תשובה ל|מענה ל|התקבל מענה)|(?<!טרם )(?<!לא )נענתה[.!]?$", title.strip()
+            ):
                 state = "answered"
-            results.append((ref, "messages", state, text[:5000]))
+            record = (ref, "messages", state, text[:5000])
+            if record not in results:
+                results.append(record)
     return results
 
 
@@ -299,6 +310,30 @@ def inbox(page, wanted):
         except Exception:
             failures += 1
     return records, failures
+
+
+def record_reply(conn, uid, key, payload):
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute(
+        """SELECT t.reference, a.result, a.started FROM draft d
+        LEFT JOIN ticket t USING(account,id) LEFT JOIN dispatch a USING(account,id)
+        WHERE d.account=? AND d.id=?""",
+        (uid, key),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    if row["reference"] is None:
+        if row["result"] not in ("unknown", "acknowledged") or payload.reference:
+            raise HTTPException(409)
+        if row["result"] == "unknown" and row["started"] > store.now() - 90:
+            raise HTTPException(409)
+        conn.execute("INSERT INTO ticket VALUES(?,?,?,?,?)", (uid, key, "", payload.state, store.now()))
+    elif row["reference"] != payload.reference:
+        raise HTTPException(409)
+    ref = payload.reference.upper()
+    if desk.refs(payload.body) - {ref}:
+        raise HTTPException(422)
+    persist(conn, uid, {ref: key}, [(ref, "manual-" + payload.channel, payload.state, payload.body)])
 
 
 def persist(conn, uid, wanted, records):

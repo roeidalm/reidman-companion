@@ -158,6 +158,7 @@ class BrowserPortal(unittest.TestCase):
                 html = f"""<form id="teacher_ticket_form" method="post" onsubmit="event.preventDefault();
                      document.querySelector('output').hidden=false">
                      <a href="{desk.POLICY}">מדיניות הפרטיות</a>
+                     <input type="hidden" name="form_fields[source]" value="6">
                      <select id="form-field-campus"><option>Example</option></select>
                      <select id="form-field-mainSubject"><option>תמיכה טכנית</option></select>
                      <select id="form-field-subSubject"><option>אפליקציה</option></select>
@@ -171,12 +172,22 @@ class BrowserPortal(unittest.TestCase):
             page.context.route("**/*", respond)
             page.goto(desk.FORM)
             details = desk.inspect_form(page, "support:יישומון")
+            self.assertEqual(details["url"], "https://land.reidman.co.il/service-ticket/?source=6")
             desk.fill(
                 page,
                 details,
                 dict.fromkeys(desk.IDENTITY, "Example") | {"campus": "Example", "extras": {}},
                 "Sample",
             )
+            self.assertFalse(page.locator("output").is_visible())
+            source = page.locator('input[type="hidden"]')
+            source.evaluate("e=>e.value='12'")
+            with self.assertRaises(desk.FormChanged):
+                desk.submit(page)
+            source.evaluate("e=>{e.value='6';e.after(e.cloneNode())}")
+            with self.assertRaises(desk.FormChanged):
+                desk.submit(page)
+            source.last.evaluate("e=>e.remove()")
             self.assertFalse(page.locator("output").is_visible())
             self.assertEqual(desk.submit(page), "CASE-3456")
             page.evaluate("document.body.prepend('A problem was detected')")
@@ -193,7 +204,9 @@ class BrowserPortal(unittest.TestCase):
                 title = "מענה לפנייה מספר TEST-345"
                 html = f"""<div class="messages"><mat-button-toggle class="mat-button-toggle-checked">הודעות אישיות</mat-button-toggle>
                     <div class="list"><div class="item"><div class="message">
-                    <div class="title">{title}</div><div class="title">Different subject</div></div></div></div>
+                    <div class="title">{title}</div>
+                    <div class="title" onclick="document.querySelector('.view .body').innerText='More details'">{title}</div>
+                    <div class="title" onclick="document.body.dataset.unrelated=1">Different subject</div></div></div></div>
                     <div class="view"><div class="title">{title}</div><div class="body">Sample answer</div></div></div>"""
                 if route.request.url.endswith("/forumappeal"):
                     html = """<h2>בקשות שהוגשו</h2><div class="student-forum-appeal"><div class="list-wrapper">
@@ -209,8 +222,10 @@ class BrowserPortal(unittest.TestCase):
                 [
                     ("TEST-345", "portal", "processing", ""),
                     ("TEST-345", "messages", "answered", "Sample answer"),
+                    ("TEST-345", "messages", "answered", "More details"),
                 ],
             )
+            self.assertIsNone(page.locator("body").get_attribute("data-unrelated"))
             browser.close()
 
     def test_companion_on_mobile(self):
@@ -289,6 +304,14 @@ class BrowserPortal(unittest.TestCase):
                 elif path == "api/drafts/test/tracking":
                     draft.update(route.request.post_data_json)
                     route.fulfill(json={"ok": True})
+                elif path == "api/drafts/review/reply":
+                    payload = route.request.post_data_json
+                    if payload["reference"] != review["reference"] or payload["channel"] != "phone":
+                        route.fulfill(status=409, json={})
+                        return
+                    review["history"].insert(0, dict(source="manual-phone", seen=101, **payload))
+                    review["state"] = payload["state"]
+                    route.fulfill(json={"ok": True})
                 elif path == "api/grants":
                     home["grants"] = [dict(id="example", expires=300, **route.request.post_data_json)]
                     route.fulfill(json=dict(token="display-once"))
@@ -308,6 +331,7 @@ class BrowserPortal(unittest.TestCase):
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
             page.locator('nav a[href="#drafts"]').click()
             page.locator('[data-draft="review"]').click()
+            self.assertEqual(page.locator("#draft a").get_attribute("href"), desk.FORM)
             page.locator('[data-action="prepare-ticket"]').click()
             form = page.locator("#send-ticket")
             for name, value in dict(
@@ -324,6 +348,15 @@ class BrowserPortal(unittest.TestCase):
             self.assertTrue(dispatches[0]["consent"])
             self.assertEqual(page.locator(".reply .ticket-content").inner_text(), "<b>Sample reply</b>")
             self.assertFalse(page.locator(".reply .ticket-content b").count())
+            page.locator('[data-action="record-reply"]').click()
+            reply = page.locator("#record-reply")
+            reply.locator("[name=channel]").select_option("phone")
+            reply.locator("textarea").fill("<i>Example call</i>")
+            reply.locator("button").click()
+            page.get_by_text("תיעוד ידני · טלפון", exact=True).wait_for()
+            self.assertEqual(page.locator(".reply .ticket-content").first.inner_text(), "<i>Example call</i>")
+            self.assertFalse(page.locator(".reply .ticket-content i").count())
+            self.assertEqual(len(dispatches), 1)
             page.locator('[data-draft="test"]').click()
             page.locator("#tracking input").fill("sample")
             page.locator("#tracking button").first.click()

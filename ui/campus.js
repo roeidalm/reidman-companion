@@ -5,7 +5,7 @@ const main = $("#main"),
   dialog = $("dialog");
 const portal = "https://students.reidman.co.il/Portals/student/login";
 const college = "https://www.reidman.co.il/";
-const help = "https://land.reidman.co.il/service-ticket/?source=12";
+const help = "https://land.reidman.co.il/service-ticket/?source=6";
 const moodle = "https://moodle.reidman.co.il/";
 const sprig = `<svg viewBox="0 0 200 245" class="sprig" aria-hidden="true">
 <g fill="none" stroke="#a2d9bf" stroke-width="2">
@@ -188,6 +188,25 @@ function week() {
  <div class="list">${current.map((e) => `<button data-day="${e.start.slice(0, 10)}">${esc(e.title)} · ${kinds[e.kind]} <bdi>${e.start.slice(0, 10)} · ${time(e.start)}</bdi></button>`).join("") || "אין אירועים"}</div></details>`;
 }
 const ticketStates = { submitted: "ממתינה למענה", processing: "בטיפול", answered: "התקבל מענה", closed: "נסגרה" };
+const replyChannels = { app: "אפליקציית רידמן", email: "דוא״ל", phone: "טלפון", sms: "מסרון" };
+function replySource(source) {
+  if (source === "messages") return "הודעה אישית";
+  if (source === "portal") return "בקשות שהוגשו";
+  return "תיעוד ידני · " + (replyChannels[source.slice(7)] || "ערוץ אחר");
+}
+function replyForm(draft) {
+  const statuses = Object.keys(ticketStates).slice(Math.max(1, Object.keys(ticketStates).indexOf(draft.state)));
+  show(`<form id="record-reply" class="stack" autocomplete="off" data-id="${draft.id}" data-ref="${esc(draft.reference || "")}">
+    <h2>תיעוד תשובה שהתקבלה</h2>
+    <b>${esc(draft.subject)} ${draft.reference ? `· <bdi>${esc(draft.reference)}</bdi>` : ""}</b>
+    <label>איפה התקבלה התשובה?<select name="channel" required><option value="">בחירה</option>
+      ${Object.entries(replyChannels).map(([key, label])=>`<option value="${key}">${label}</option>`).join("")}</select></label>
+    <label>מצב הפנייה<select name="state">${statuses.map(key =>
+      `<option value="${key}" ${key === "answered" ? "selected" : ""}>${ticketStates[key]}</option>`).join("")}</select></label>
+    <label>תוכן התשובה או סיכום השיחה<textarea name="body" rows="5" maxlength="5000" required></textarea></label>
+    <small>התיעוד יישמר בחשבון שלך בלבד. אין להדביק קודי אימות, מספרי זהות או מידע רפואי.</small>
+    <button>שמירת התשובה</button></form>`);
+}
 const deliveryLabels = { submitted: "התקבלה אסמכתה", unknown: "נדרש בירור", acknowledged: "ממתינה לאסמכתה" };
 function ticketLabel(d) {
   return ticketStates[d.state] || deliveryLabels[d.delivery] || "טיוטה";
@@ -196,19 +215,20 @@ function tracking(draft) {
   if (!draft) return "";
   const inbox = state.cloud?.inbox;
   const history = draft.history || [];
-  const synced = draft.state && state.cloud?.portal;
+  const synced = draft.auto_tracking && state.cloud?.portal;
   const records = history.map((entry) =>
-    `<article class="reply"><div class="between"><b>${entry.source === "messages" ? "הודעה אישית" : "בקשות שהוגשו"}</b>
+    `<article class="reply"><div class="between"><b>${esc(replySource(entry.source))}</b>
     ${entry.state ? `<span class="tag">${ticketStates[entry.state]}</span>` : ""}</div>
     <small>נקלט ב־${israelTime(entry.seen)}</small>
     ${entry.body ? `<p class="ticket-content">${esc(entry.body)}</p>` : ""}</article>`).join("");
-  const auto = synced ? `<p>השרת בודק בקשות והודעות אישיות בסריקות הפורטל ומציג רק התאמות עם מספר פנייה מפורש. תשובות שמגיעות רק למייל או לטלפון אינן מופיעות כאן.</p>
+  const auto = synced ? `<p>השרת בודק בקשות והודעות אישיות בפורטל לפי מספר הפנייה. אפשר לתעד תשובה שהתקבלה בערוץ אחר.</p>
     ${inbox?.status && inbox.status !== "ok" ? '<p class="course-note">בדיקת ההתכתבות לא הושלמה. ייתכנו תשובות נוספות בפורטל.</p>' : ""}
     ${inbox?.checked ? `<small>בדיקת פניות אחרונה ב־${israelTime(inbox.checked)}</small>` : ""}
-    <button class="secondary" data-action="portal-check">בדיקת תשובות עכשיו</button>` : "";
+    <button class="secondary" data-action="portal-check">בדיקת תשובות עכשיו</button>` :
+    draft.state && draft.state !== "closed" && state.cloud?.portal ? "<small>מעקב ידני בלבד. לסריקת הפורטל נדרשת אסמכתה ייחודית של 3 עד 36 תווים הכוללת ספרה, באותיות לועזיות, ספרות ומקפים.</small>" : "";
   const manual = draft.delivery === "submitted" ? "" : `<form id="tracking" data-id="${draft.id}" class="stack">
     <h3>${draft.reference ? "עדכון ידני" : "יש לך אסמכתה מהמכללה?"}</h3>
-    <label>מספר פנייה<input required maxlength="64" name="reference" autocomplete="off" value="${esc(draft.reference || "")}"></label>
+    <label>מספר פנייה<input required maxlength="64" name="reference" autocomplete="off" ${draft.reference && history.length ? "readonly" : ""} value="${esc(draft.reference || "")}"></label>
     <label>מצב הפנייה<select name="state">${Object.entries(ticketStates).map(([key, label]) =>
       `<option value="${key}" ${draft.state === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
     <div class="actions"><button>שמירת מעקב</button>
@@ -220,6 +240,7 @@ function tracking(draft) {
     ${draft.attempted ? `<small>ניסיון שליחה ב־${israelTime(draft.attempted)}</small>` : ""}
     ${draft.delivery && !draft.reference ? `<p class="course-note">${draft.delivery === "acknowledged" ? "הטופס הציג אישור ללא מספר פנייה." : "לא ניתן לוודא אם הפנייה נקלטה."} השליחה החוזרת חסומה. יש לבדוק בפורטל או במייל ולהוסיף את האסמכתה שהתקבלה.</p>` : ""}
     ${records || (draft.reference ? "<p>אין עדיין עדכון תואם מהפורטל.</p>" : "")}
+    ${state.cloud && (draft.state || draft.delivery) ? '<button class="secondary" data-action="record-reply">תיעוד תשובה שהתקבלה</button>' : ""}
     ${auto}${manual}</section>`;
 }
 function previewForm(id, preview) {
@@ -515,6 +536,11 @@ async function handleButton(b) {
     return;
   }
   switch (d.action) {
+    case "record-reply": {
+      const item = state.drafts.find(row=>row.id === $("#draft").dataset.id);
+      if (item) replyForm(item);
+      break;
+    }
     case "prepare-ticket": {
       const id = $("#draft").dataset.id;
       const current = $("#draft");
@@ -572,7 +598,7 @@ async function handleButton(b) {
     }
     case "untrack": {
       const id = $("#tracking").dataset.id;
-      if (!confirm("למחוק את האסמכתה והמעקב האישי ולחזור לעריכה?")) break;
+      if (!confirm("למחוק את האסמכתה ואת כל התשובות השמורות במעקב האישי?")) break;
       await api("drafts/" + id + "/tracking", null, "DELETE");
       state = await api("home");
       draftPanel(id);
@@ -633,6 +659,21 @@ document.addEventListener("submit", async (ev) => {
   button.disabled = true;
   try {
     switch (form.id) {
+      case "record-reply": {
+        const id = form.dataset.id;
+        try {
+          await api("drafts/" + id + "/reply", {...values, reference:form.dataset.ref});
+        } catch (e) {
+          if (e.status === 422) return notify("יש להזין תשובה ולוודא שמספר הפנייה שמופיע בה תואם לאסמכתה השמורה.");
+          if (e.status === 409) return notify("יש להמתין לסיום השליחה ולבדוק שהאסמכתה לא השתנתה.");
+          throw e;
+        }
+        if (form === $("#record-reply")) dialog.close();
+        state = await api("home");
+        if (location.hash === "#drafts" && $("#draft")?.dataset.id === id) draftPanel(id);
+        notify("התשובה נשמרה במעקב האישי.");
+        break;
+      }
       case "send-ticket": {
         const id = form.dataset.id;
         const extras = {};

@@ -295,7 +295,9 @@ def track(draft_id: str, payload: Tracking, who=Depends(user), conn=Depends(conn
     uid = who["id"]
     conn.execute("BEGIN IMMEDIATE")
     if conn.execute(
-        """SELECT 1 FROM dispatch WHERE account=? AND id=? AND result='submitted'""", (uid, draft_id)
+        """SELECT 1 FROM dispatch WHERE account=? AND id=?
+           AND (result='submitted' OR (result='unknown' AND started>?))""",
+        (uid, draft_id, store.now() - 90),
     ).fetchone():
         raise HTTPException(409)
     if conn.execute(
@@ -303,15 +305,22 @@ def track(draft_id: str, payload: Tracking, who=Depends(user), conn=Depends(conn
         (uid, draft_id, payload.reference),
     ).fetchone():
         raise HTTPException(409)
-    conn.execute(
-        """DELETE FROM ticket WHERE account=? AND id=? AND reference<>?""", (uid, draft_id, payload.reference)
-    )
+    existing = conn.execute(
+        "SELECT reference FROM ticket WHERE account=? AND id=?", (uid, draft_id)
+    ).fetchone()
+    reference = payload.reference
+    if existing and existing["reference"]:
+        if existing["reference"].upper() == reference.upper():
+            reference = existing["reference"]
+        elif conn.execute("SELECT 1 FROM ticket_update WHERE account=? AND id=?", (uid, draft_id)).fetchone():
+            # Reassigning history to a different case would misattribute replies.
+            raise HTTPException(409)
     if not conn.execute(
         """INSERT INTO ticket(account,id,reference,state,updated)
         SELECT account,id,?,?,? FROM draft WHERE account=? AND id=?
         ON CONFLICT(account,id) DO UPDATE SET reference=excluded.reference,
             state=excluded.state,updated=excluded.updated""",
-        (payload.reference, payload.state, store.now(), who["id"], draft_id),
+        (reference, payload.state, store.now(), who["id"], draft_id),
     ).rowcount:
         raise HTTPException(404)
     return {"ok": True}
@@ -480,6 +489,19 @@ def owner(who=Depends(user), conn=Depends(connection)):
     if not cloud.profile(conn, who["id"]) or not secure():
         raise HTTPException(403)
     return who["id"]
+
+
+class ReceivedReply(Payload):
+    reference: str = Field(max_length=64)
+    channel: Literal["app", "email", "phone", "sms"]
+    state: Literal["processing", "answered", "closed"]
+    body: str = Field(min_length=1, max_length=5000)
+
+
+@app.post("/api/drafts/{draft_id}/reply")
+def record_reply(draft_id: str, payload: ReceivedReply, uid=Depends(owner), conn=Depends(connection)):
+    tickets.record_reply(conn, uid, draft_id, payload)
+    return {"ok": True}
 
 
 class Dispatch(Payload):
