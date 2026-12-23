@@ -16,6 +16,21 @@ def account_lock(uid):
         return LOCKS.setdefault(uid, threading.RLock())
 
 
+def request_portal(conn, uid):
+    """Let an operator request a regular refresh in the running service, never a second writer."""
+    return bool(
+        conn.execute(
+            """
+        INSERT INTO portal_request(account,requested)
+        SELECT i.account,? FROM integration i JOIN account a ON a.id=i.account
+        WHERE i.account=? AND i.name='portal' AND i.status IN ('ok','review')
+            AND i.data IS NOT NULL AND a.active=1 AND a.demo=0
+        ON CONFLICT(account) DO UPDATE SET requested=excluded.requested""",
+            (store.now(), uid),
+        ).rowcount
+    )
+
+
 class Scheduler:
     def __init__(self):
         self.wake = threading.Event()
@@ -44,10 +59,11 @@ class Scheduler:
                 return [], 60
             with store.db() as conn:
                 rows = conn.execute("""
-                    SELECT p.account, i.name, i.next_check, i.status
+                    SELECT p.account, i.name, i.next_check, i.status, q.requested
                     FROM sync_profile p JOIN account a ON a.id=p.account
                     LEFT JOIN integration i ON i.account=p.account
                         AND (i.name='worker' OR (i.name IN ('portal','google','moodle') AND i.data IS NOT NULL))
+                    LEFT JOIN portal_request q ON q.account=i.account AND i.name='portal'
                     WHERE a.active=1 AND a.demo=0
                     ORDER BY i.next_check, p.account""").fetchall()
             now = store.now()
@@ -57,7 +73,7 @@ class Scheduler:
                 self.pending.pop(uid, None)
                 self.backoff.pop(uid, None)
             jobs = defaultdict(set)
-            for uid, name, deadline, status in rows:
+            for uid, name, deadline, status, requested in rows:
                 if uid in self.running:
                     continue
                 if self.backoff.get(uid, 0) > now:
@@ -67,7 +83,7 @@ class Scheduler:
                     jobs[uid].update(self.pending[uid])
                 if name == "portal" and status == "reauth":
                     continue
-                if not deadline or deadline <= now:
+                if not deadline or deadline <= now or (requested and now - requested < 300):
                     jobs[uid].add(name or "worker")
                 else:
                     wait = min(wait, deadline - now)

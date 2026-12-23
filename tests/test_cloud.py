@@ -153,6 +153,30 @@ class Worker(unittest.TestCase):
         cloud.save(self.conn, self.uid, "portal", self.saved)
         self.conn.commit()
 
+    def test_course_directory_stays_encrypted_and_owner_only(self):
+        from datetime import date
+
+        from app.main import home
+
+        courses = [dict(name="Private example", id="17", deadlines=1, undated=0)]
+        stats = dict(lessons=0, exams=0, weeks=44, course_issues=0, directory=courses)
+        self.prepare_portal((dict(session="current"), [], 0, date(2032, 1, 1), date(2032, 2, 1), stats))
+        self.saved["coverage"]["gap"] = 1
+        cloud.save(self.conn, self.uid, "portal", self.saved)
+        self.conn.commit()
+        cloud.poll_portal(self.conn, self.uid)
+        self.assertTrue(self.scan.call_args.args[2])
+        self.assertNotIn("Private example", str(cloud.status(self.conn, self.uid)))
+        self.assertNotIn(
+            b"Private example",
+            self.conn.execute("SELECT data FROM integration WHERE name='portal'").fetchone()[0],
+        )
+        self.assertEqual(home(dict(id=self.uid, demo=False), self.conn)["courses"], courses)
+        other = store.create(self.conn)
+        self.assertEqual(home(dict(id=other, demo=False), self.conn)["courses"], [])
+        self.conn.execute("DELETE FROM integration WHERE name='portal'")
+        self.assertEqual(home(dict(id=self.uid, demo=False), self.conn)["courses"], [])
+
     def test_expiry_reauth_rescans_and_reuses_new_session(self):
         from datetime import date
 

@@ -190,10 +190,12 @@ def home(who=Depends(user), conn=Depends(connection)):
         WHERE account=? AND kind='schedule:read' AND expires>? ORDER BY expires DESC""",
         (uid, store.now()),
     )
+    directory = []
     return {
         "demo": bool(who["demo"]),
         "topics": TOPICS,
-        "cloud": cloud.status(conn, uid),
+        "cloud": cloud.status(conn, uid, directory=directory),
+        "courses": directory,
         "events": store.events(conn, uid),
         "calendar_links": managed,
         "drafts": [dict(row) for row in drafts],
@@ -557,6 +559,7 @@ def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn
             conn.execute("DELETE FROM consent WHERE account=?", (uid,))
         if name == "portal":
             conn.execute("DELETE FROM integration WHERE account=? AND name='courses'", (uid,))
+            conn.execute("DELETE FROM portal_request WHERE account=?", (uid,))
             with cloud.CHALLENGE_LOCK:
                 cloud.RETRY.discard(uid)
         conn.commit()

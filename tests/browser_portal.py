@@ -92,6 +92,63 @@ class BrowserPortal(unittest.TestCase):
             self.assertTrue(summary["overview_checked"])
             browser.close()
 
+    def test_course_direct_links_and_enrolment_screen(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            page = campus.fresh(browser, {})
+
+            def respond(route):
+                html = """<main id="region-main"><h1>Example course</h1>
+                    <ul><li id="module-1" class="activity modtype_assign">
+                      <span class="activityname">One</span>
+                    </li></ul></main>"""
+                route.fulfill(status=200, content_type="text/html", body=html)
+
+            page.route("**/*", respond)
+            courses = {}
+            page.goto(campus.MOODLE + "/course/view.php?id=17")
+            self.assertEqual(campus.read_course(page, courses, expected="18"), "other")
+            self.assertEqual(campus.read_course(page, courses), "read")
+            self.assertEqual(campus.read_course(page, courses), "duplicate")
+            page.goto(campus.MOODLE + "/enrol/index.php?id=18")
+            self.assertEqual(campus.read_course(page, courses), "enrolment")
+            page.goto("https://example.invalid/course/view.php?id=18")
+            self.assertEqual(campus.read_course(page, courses), "unknown")
+            self.assertEqual(list(courses), ["17"])
+            self.assertEqual(courses["17"][2], dict(id="17", name="Example course", deadlines=0, undated=1))
+            browser.close()
+
+    def test_course_gap_reads_each_destination_once(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            page = campus.fresh(browser, {})
+            viewed = []
+
+            def respond(route):
+                url = route.request.url
+                if url == campus.ROOT + "/courses":
+                    html = """<button onclick="window.open('https://moodle.reidman.co.il/my/')">moodle</button>"""
+                    html += "".join(
+                        f"""<button onclick="window.open('https://moodle.reidman.co.il/course/view.php?id={i}')">לאתר moodle</button>"""
+                        for i in (3, 4)
+                    )
+                elif url == campus.MOODLE + "/my/":
+                    html = '<a href="/course/view.php?id=3">Only one on dashboard</a>'
+                else:
+                    viewed.append(url)
+                    html = '<main id="region-main"><h1>Course</h1></main>'
+                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+
+            page.context.route("**/*", respond)
+            _, missing, metrics = campus.moodle(page)
+            self.assertEqual(metrics["courses"], 2)
+            self.assertEqual(metrics["direct_courses"], 2)
+            self.assertEqual(metrics["gap"], 0)
+            self.assertEqual(missing, 0)
+            self.assertEqual(campus.course_ids(viewed), ["3", "4"])
+            self.assertEqual(len([url for url in viewed if "view.php" in url]), 2)
+            browser.close()
+
     def test_companion_on_mobile(self):
         with sync_playwright() as engine:
             browser = campus.browser(engine)
@@ -119,6 +176,7 @@ class BrowserPortal(unittest.TestCase):
             home = dict(
                 demo=False,
                 events=[event],
+                courses=[dict(id="17", name="Example <mark>course</mark>", deadlines=0, undated=1)],
                 cloud=cloud,
                 changes=[change],
                 drafts=[draft],
@@ -148,6 +206,13 @@ class BrowserPortal(unittest.TestCase):
             page.goto("https://example.invalid/")
             page.locator(".changes .update").wait_for()
             page.locator('[data-action="portal-check"]').click()
+            page.locator('nav a[href="#services"]').click()
+            self.assertEqual(
+                page.locator(".directory .list a").get_attribute("href"),
+                campus.MOODLE + "/course/view.php?id=17",
+            )
+            self.assertEqual(page.locator(".directory mark").count(), 0)
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
             page.locator('nav a[href="#drafts"]').click()
             page.locator("[data-draft]").click()
             page.locator("#tracking input").fill("sample")

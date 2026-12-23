@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS integration(
     account TEXT REFERENCES sync_profile ON DELETE CASCADE,
     name TEXT NOT NULL, data BLOB, status TEXT NOT NULL, checked INTEGER, issues INTEGER DEFAULT 0, next_check INTEGER,
     PRIMARY KEY(account,name));
+CREATE TABLE IF NOT EXISTS portal_request(
+    account TEXT PRIMARY KEY REFERENCES sync_profile ON DELETE CASCADE,
+    requested INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS consent(
     state TEXT PRIMARY KEY, account TEXT REFERENCES sync_profile ON DELETE CASCADE,
     verifier TEXT, expires INTEGER NOT NULL);
@@ -144,7 +147,7 @@ def report(conn, uid, name, status, issues=0, *, due=None):
     )
 
 
-def status(conn, uid):
+def status(conn, uid, *, directory=None):
     if not profile(conn, uid):
         return None
     rows = {
@@ -160,6 +163,8 @@ def status(conn, uid):
         rows["setup_client"] = provisioned_id(conn, uid)
     if "portal" in rows:
         data = read(conn, uid, "portal") or {}
+        if directory is not None:
+            directory.extend(data.get("directory", []))
         rows["coverage"] = data.get("coverage", {})
         portal = rows["portal"]
         portal["last_success"] = rows["coverage"].get("last_success")
@@ -558,7 +563,7 @@ def run_portal(conn, uid, data):
     started = store.now()
     print("Portal scan started.", flush=True)
     coverage = data.get("coverage", {})
-    incomplete = coverage.get("gap", 0) > 0 and "overview_checked" not in coverage
+    incomplete = coverage.get("gap", 0) > 0 and "directory" not in data
     full = retry or incomplete or started - data.get("last_full", 0) >= 6 * 3600
     with sync_playwright() as engine:
         browser = campus.browser(engine)
@@ -610,6 +615,7 @@ def run_portal(conn, uid, data):
     if full:
         if not stats.get("course_failed"):
             coverage.pop("course_failed", None)
+            data["directory"] = stats.pop("directory", [])
             data["last_full"] = store.now()
             coverage.update(
                 full_checked=store.now(), full_lessons=stats["lessons"], full_weeks=stats["weeks"]
@@ -667,6 +673,7 @@ def poll_portal(conn, uid):
             now = store.now()
             due = min(now + 300, deadline) if deadline and deadline > now else now + 300
             report(conn, uid, "portal", "error", due=due)
+    conn.execute("DELETE FROM portal_request WHERE account=?", (uid,))
     conn.commit()
     if changed is not None:
         print("Portal scan completed.", flush=True)

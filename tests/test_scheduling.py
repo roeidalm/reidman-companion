@@ -186,3 +186,32 @@ class Scheduling(unittest.TestCase):
         self.clock += 600
         self.assertEqual(self.batch(), {self.a: {"google", "moodle"}, self.b: {"google", "moodle"}})
         self.assertEqual(self.scan.call_count, 4)
+
+    def test_trusted_refresh_survives_restart_and_preserves_grants(self):
+        from app import admin
+
+        self.batch()
+        self.clock += 1000
+        with store.db() as c:
+            store.grant(c, self.a, "session", 3600)
+            c.execute("UPDATE account SET active=0 WHERE id=?", (self.b,))
+            self.assertFalse(scheduling.request_portal(c, self.b))
+        with patch("sys.argv", ["admin", "refresh", self.a]):
+            admin.main()
+            admin.main()
+        self.scheduler = scheduling.Scheduler()
+        self.assertEqual(self.batch(), {self.a: {"portal"}})
+        self.assertEqual(self.status(self.a)["next_check"], self.clock + 1200)
+        with store.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM grant_key").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM portal_request").fetchone()[0], 0)
+            cloud.report(c, self.a, "portal", "reauth")
+            self.assertFalse(scheduling.request_portal(c, self.a))
+        self.assertFalse(self.batch())
+
+    def test_old_operator_request_is_not_replayed_after_downtime(self):
+        self.batch()
+        with store.db() as c:
+            self.assertTrue(scheduling.request_portal(c, self.a))
+        self.clock += 301
+        self.assertFalse(self.batch())

@@ -3,6 +3,7 @@
 import json
 import re
 import shutil
+from collections import Counter
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -226,6 +227,74 @@ def enrolled_courses(home, linked):
     )
 
 
+def course_summary(tab, cid):
+    """Collect only displayed course metadata and the dates supported by our parser."""
+    heading = tab.locator("h1:visible").first
+    name = heading.inner_text() if heading.count() else tab.title().split("|")[0]
+    name = " ".join(name.split())[:160]
+    if not name or "://" in name or "@" in name:
+        name = "קורס Moodle"
+    cards = [dict(card, course=cid) for card in activities(tab)]
+    rows, issues, undated = academic.activities(cards)
+    return rows, issues, dict(id=cid, name=name, deadlines=len(rows), undated=undated)
+
+
+def read_course(tab, courses, expected=None):
+    dest = urlsplit(tab.url)
+    if dest.scheme != "https" or dest.netloc != urlsplit(MOODLE).netloc:
+        return "unknown"
+    if dest.path == "/enrol/index.php":
+        return "enrolment"
+    if dest.path.startswith("/login/"):
+        return "login"
+    ids = course_ids([tab.url])
+    if not ids or (expected and ids != [expected]):
+        return "other"
+    cid = ids[0]
+    if cid in courses:
+        return "duplicate"
+    if not tab.locator("#page-course-view-topics, #region-main, .course-content").count():
+        return "unreadable"
+    courses[cid] = course_summary(tab, cid)
+    return "read"
+
+
+def linked_courses(page, links, count, courses):
+    """Resolve a discrepancy through the portal's own Moodle navigation buttons."""
+    from playwright.sync_api import Error
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+
+    results = Counter()
+    for i in range(count):
+        check_session(page)
+        if links.count() != count:
+            break
+        button = links.nth(i)
+        if " ".join(button.inner_text().lower().split()) != "לאתר moodle":
+            continue
+        try:
+            with page.expect_popup(timeout=10000) as popup:
+                button.click()
+            tab = popup.value
+        except Error:
+            break
+        try:
+            try:
+                tab.wait_for_url(MOODLE + "/course/view.php?**", wait_until="domcontentloaded", timeout=7500)
+            except BrowserTimeout:
+                pass
+            outcome = read_course(tab, courses)
+            results[outcome] += 1
+            if outcome in ("unknown", "login"):
+                break
+        except Error:
+            break
+        finally:
+            tab.close()
+        page.wait_for_timeout(600)
+    return results
+
+
 def moodle(page):
     connect = page.get_by_role("button", name="moodle", exact=True)
     open_portal(page, "courses", connect)
@@ -237,21 +306,47 @@ def moodle(page):
     home = popup.value
     home.wait_for_url(MOODLE + "/my/**", timeout=22000)
     ids, metrics = enrolled_courses(home, linked)
+    home.close()
+    courses = {}
+    outcomes = Counter()
+    # Read the courses directly from the portal when the dashboard is missing
+    # links. Skip a second fetch of every course already read through a popup.
+    if len(ids) < linked <= 15:
+        outcomes = linked_courses(page, links, linked, courses)
+    direct = len(courses)
     course = page.context.new_page()
-    cards = []
-    checked = 0
     for cid in ids:
+        if cid in courses:
+            continue
         rsp = course.goto(MOODLE + "/course/view.php?id=" + cid, wait_until="domcontentloaded")
-        if not rsp or not rsp.ok or course_ids([course.url]) != [cid]:
-            continue
-        if not course.locator("#page-course-view-topics, #region-main, .course-content").count():
-            continue
-        checked += 1
-        cards.extend(dict(card, course=cid) for card in activities(course))
+        if rsp and rsp.ok:
+            read_course(course, courses, expected=cid)
         course.wait_for_timeout(400)
-    rows, missing, undated = academic.activities(cards)
-    gap = max(len(ids), linked) - checked
-    return rows, missing + gap, dict(metrics, courses=checked, gap=gap, undated=undated)
+    missing_dashboard = len(set(ids) - courses.keys())
+    unresolved = (
+        max(0, linked - direct - outcomes["duplicate"]) if outcomes else max(0, linked - len(courses))
+    )
+    gap = max(unresolved, missing_dashboard)
+    rows = [row for items, _, _ in courses.values() for row in items]
+    missing = sum(issues for _, issues, _ in courses.values())
+    directory = [entry for _, _, entry in courses.values()]
+    return (
+        rows,
+        missing + gap,
+        dict(
+            metrics,
+            courses=len(courses),
+            gap=gap,
+            directory=directory,
+            undated=sum(entry["undated"] for entry in directory),
+            direct_courses=direct,
+            duplicate_links=outcomes["duplicate"],
+            enrolment_links=outcomes["enrolment"],
+            login_links=outcomes["login"],
+            other_links=outcomes["other"],
+            unreadable_links=outcomes["unreadable"],
+        ),
+    )
 
 
 def scan(browser, session, full):

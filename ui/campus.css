@@ -694,3 +694,21 @@ summary {
   width: auto;
   flex-shrink: 0;
 }
+.directory {
+  margin: 24px 0;
+}
+.directory .list {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 0 26px;
+}
+.directory small {
+  display: block;
+  margin-top: 5px;
+}
+.course-note {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--sand);
+  color: #693f10;
+}

@@ -181,7 +181,8 @@ function week() {
  ${changeLog()}
  <section class="panel"><h2>גישה מהירה</h2><div class="list">
  <a href="#drafts">פנייה למכללה <span>←</span></a>
- ${external("פורטל הסטודנטים", portal)}${external("Moodle", moodle)}
+ ${state.courses?.length ? `<a href="#services">הקורסים שלי ב־Moodle (${state.courses.length}) <span>←</span></a>` : external("Moodle", moodle)}
+ ${external("פורטל הסטודנטים", portal)}
  <a href="#connect">ייבוא והרשאות <span>←</span></a></div></section>
  </aside></div><details><summary>כל המועדים בלוח</summary>
  <div class="list">${current.map((e) => `<button data-day="${e.start.slice(0, 10)}">${esc(e.title)} · ${kinds[e.kind]} <bdi>${e.start.slice(0, 10)} · ${time(e.start)}</bdi></button>`).join("") || "אין אירועים"}</div></details>`;
@@ -239,6 +240,33 @@ function draftPanel(id) {
     };
   }
 }
+function coverageNote(c) {
+  if (!c?.gap) return "";
+  const reason = c.enrolment_links ? `קישורים שהובילו למסך הרשמה ב־Moodle · ${c.enrolment_links}` :
+    c.login_links ? `קישורים שדרשו כניסה נוספת ל־Moodle · ${c.login_links}` :
+    c.other_links ? `קישורים שהובילו לדף אחר ב־Moodle · ${c.other_links}` :
+    `קישורים שעדיין לא אומתו · ${c.gap}`;
+  return `<p class="course-note">${reason}. כדאי לבדוק דרך
+    <a href="https://students.reidman.co.il/Portals/student/courses" target="_blank" rel="noopener noreferrer">השיעורים שלי בפורטל ↗</a>.</p>`;
+}
+function courseDirectory() {
+  const courses = state.courses || [];
+  if (!courses.length) return "";
+  const c = state.cloud?.coverage;
+  const cards = courses.map((course) => {
+    if (!/^[1-9][0-9]{0,9}$/.test(course.id)) return "";
+    return `<a href="${moodle}course/view.php?id=${course.id}" target="_blank" rel="noopener noreferrer">
+      <span><strong>${esc(course.name)}</strong>
+      <small>${course.deadlines ? "מועדי הגשה או סגירה שנמצאו · " + course.deadlines : "לא נמצא מועד הגשה בכרטיסים"}
+      ${course.undated ? " · פעילויות ללא מועד גלוי " + course.undated : ""}</small></span>
+      <span aria-hidden="true">↗</span></a>`;
+  }).join("");
+  return `<section class="panel directory"><div class="between"><h2>הקורסים שלי ב־Moodle</h2>
+    <span class="tag">${courses.length} קורסים</span></div>
+    ${c?.full_checked ? `<small>עודכן ב־${israelTime(c.full_checked)}</small>` : ""}
+    ${c?.course_failed ? "<p>הבדיקה האחרונה נכשלה. מוצגת הרשימה הקודמת.</p>" : coverageNote(c)}
+    <div class="list">${cards}</div></section>`;
+}
 function services() {
   const student = "https://students.reidman.co.il/Portals/student/";
   const groups = [
@@ -273,6 +301,7 @@ function services() {
     ],
   ];
   main.innerHTML = `<h1>שירותי המכללה</h1><p>הקישורים נפתחים באתרים הרשמיים. ייתכן שתידרש שם כניסה נוספת.</p>
+ ${courseDirectory()}
  <div class="grid">${groups.map(([name, ...links]) => `<section class="panel"><h2>${name}</h2><div class="list">${links.join("")}</div></section>`).join("")}</div>
  <section class="panel stack"><h2>דרך מערכות המכללה</h2><p>לתשלומים, הצהרות ועדכון פרטים יש להיכנס לפורטל. משובים, קרן שכר לימוד, שאלות ותשובות ו־WhatsApp זמינים מתפריט האפליקציה. אם Moodle מבקש הזדהות אפשר לנסות להיכנס דרך ״השיעורים שלי״ בפורטל.</p></section>`;
 }
@@ -311,7 +340,7 @@ function connectionStatus(c) {
   ${c.portal?.next_check ? `<small>בדיקת הפורטל הבאה מתוכננת ל־${israelTime(c.portal.next_check)}</small>` : ""}
   ${coverage.full_checked ? `<p>בבדיקה המלאה ב־${new Date(coverage.full_checked*1000).toLocaleString("he-IL",{timeZone:zone})} נמצאו ${coverage.full_lessons} שיעורים ב־${coverage.full_weeks} שבועות. נבדקו ${coverage.courses} קורסי Moodle ונמצאו ${coverage.deadlines} מועדי סגירה או הגשה.</p>` : ""}
   ${coverage.undated ? `<small>${coverage.undated} פעילויות ללא מועד גלוי בכרטיס הקורס לא נוספו ליומן.</small>` : ""}
-  ${coverage.gap ? `<p>נמצא פער של ${coverage.gap} בין מספר הקישורים לקורסים ובין הקורסים שנקראו. ייתכנו קישורים כפולים או קורסים חסרים.</p>` : ""}`;
+  ${coverageNote(coverage)}`;
 }
 function connections() {
   const c = state.cloud;
@@ -643,6 +672,7 @@ setInterval(async () => {
         if (current !== state || panel !== $("#connection-status")) return;
         state = updated;
         if ($(".weekbar") && !dialog.open) week();
+        if (location.hash === "#services" && !dialog.open) services();
       } else {
         state.cloud = next;
       }

@@ -2,12 +2,13 @@
 
 import argparse
 
+from . import scheduling
 from .store import create, db, grant, init
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["invite", "list", "reissue", "disable", "erase"])
+    parser.add_argument("operation", choices=["invite", "list", "reissue", "disable", "erase", "refresh"])
     parser.add_argument("account", nargs="?")
     args = parser.parse_args()
     init()
@@ -23,6 +24,13 @@ def main():
             uid = args.account
             if not conn.execute("SELECT 1 FROM account WHERE id=? AND demo=0", (uid,)).fetchone():
                 parser.error("A valid non-demo account is required")
+            if args.operation == "refresh":
+                if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='portal_request'"
+                ).fetchone() or not scheduling.request_portal(conn, uid):
+                    parser.error("An active, connected portal is required")
+                print("Portal refresh requested")
+                return
             conn.execute("DELETE FROM grant_key WHERE account=?", (uid,))
             if args.operation == "disable":
                 conn.execute("UPDATE account SET active=0 WHERE id=?", (uid,))
