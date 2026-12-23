@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 import urllib.error
 from pathlib import Path
@@ -27,6 +28,63 @@ DTEND:20320518T090000Z
 STATUS:CONFIRMED
 END:VEVENT
 END:VCALENDAR"""
+
+
+class Scheduler(unittest.TestCase):
+    def test_separate_clocks_and_no_scan_time_drift(self):
+        elapsed = 0
+        calls = []
+        stop = threading.Event()
+
+        def run(*, portal, providers):
+            nonlocal elapsed
+            calls.append((elapsed, portal, providers))
+            elapsed += 15
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed > 3600 or len(calls) > 6:
+                stop.set()
+            return False
+
+        with (
+            patch.object(cloud.time, "monotonic", side_effect=lambda: elapsed),
+            patch.object(cloud, "cycle", side_effect=run),
+            patch.object(cloud.WAKE, "wait", side_effect=wait),
+        ):
+            cloud.serve(stop)
+        self.assertEqual(
+            calls,
+            [
+                (0, True, True),
+                (1200, True, False),
+                (1800, False, True),
+                (2400, True, False),
+                (3600, True, True),
+            ],
+        )
+
+    def test_manual_request_checks_all_sources_and_stop_does_not_trigger_a_scan(self):
+        stop = threading.Event()
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 2:
+                stop.set()
+            return True
+
+        with (
+            patch.object(cloud.time, "monotonic", return_value=100),
+            patch.object(cloud, "cycle") as run,
+            patch.object(cloud.WAKE, "wait", side_effect=wait),
+        ):
+            cloud.serve(stop)
+        self.assertEqual(waits, [1200, 1200])
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs, dict(portal=True, providers=True))
 
 
 class Worker(unittest.TestCase):
@@ -88,6 +146,23 @@ class Worker(unittest.TestCase):
                 self.google[key].update(body, etag="two")
         self.writes.append(method)
         return {}
+
+    def test_portal_only_pushes_changes_and_leaves_provider_schedule_independent(self):
+        with (
+            patch.object(cloud, "poll_portal", side_effect=[None, False, True]) as portal,
+            patch.object(cloud, "run_google", return_value=0) as google,
+            patch.object(cloud, "run_feed", return_value=0) as feed,
+        ):
+            cloud.cycle(providers=False)
+            cloud.cycle(providers=False)
+            google.assert_not_called()
+            cloud.cycle(providers=False)
+            google.assert_called_once()
+            feed.assert_not_called()
+            cloud.cycle(portal=False)
+            self.assertEqual(google.call_count, 2)
+            feed.assert_called_once()
+            self.assertEqual(portal.call_count, 3)
 
     def test_cycle_create_repeat_move_omission_cancel(self):
         cloud.cycle()
@@ -189,8 +264,14 @@ class Worker(unittest.TestCase):
             ask()
 
         self.login.side_effect = expire
-        with patch.object(cloud, "CODE_WINDOW", 0):
+        with patch.object(cloud, "CODE_WINDOW", 0), patch("builtins.print") as notices:
             cloud.poll_portal(self.conn, self.uid)
+        messages = [call.args for call in notices.call_args_list]
+        self.assertIn(("Portal verification code requested.",), messages)
+        self.assertIn(("Portal verification window expired.",), messages)
+        self.assertNotIn(("Portal scan completed.",), messages)
+        self.assertNotIn(self.uid, str(messages))
+        self.assertNotIn("fictional", str(messages))
         before = cloud.status(self.conn, self.uid)
         self.assertEqual(before["portal"]["status"], "reauth")
         self.assertTrue(before["retry_login"])

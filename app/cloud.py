@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +41,7 @@ MOODLE = "https://moodle.reidman.co.il/calendar/export_execute.php"
 WAKE = threading.Event()
 LOCK = threading.Lock()
 INTERVAL = 1800
+PORTAL_INTERVAL = 1200
 CODE_WINDOW = 180
 CHALLENGES = {}
 CHALLENGE_LOCK = threading.Lock()
@@ -505,11 +507,13 @@ def challenge(conn, uid):
     try:
         report(conn, uid, "portal", "otp")
         conn.commit()
+        print("Portal verification code requested.", flush=True)
         code = queue.get(timeout=CODE_WINDOW)
         report(conn, uid, "portal", "waiting")
         conn.commit()
         return code
     except Empty:
+        print("Portal verification window expired.", flush=True)
         raise campus.SignInRequired() from None
     finally:
         with CHALLENGE_LOCK:
@@ -535,13 +539,18 @@ def run_portal(conn, uid, data):
     if retry:
         report(conn, uid, "portal", "waiting")
         conn.commit()
+    print("Portal scan started.", flush=True)
     full = retry or store.now() - data.get("last_full", 0) >= 6 * 3600
     with sync_playwright() as engine:
         browser = campus.browser(engine)
         try:
             try:
                 scan = campus.scan(browser, data, full)
-            except campus.SignInRequired:
+            except campus.SignInRequired as exc:
+                if isinstance(exc, campus.InactivityNotice):
+                    print("Portal displayed an inactivity notice.", flush=True)
+                else:
+                    print("Portal sign-in required.", flush=True)
                 if not data.get("credentials"):
                     raise
 
@@ -560,6 +569,7 @@ def run_portal(conn, uid, data):
                     data.pop("blocked", None)
                     save(conn, uid, "portal", data)
                     conn.commit()
+                    print("Portal sign-in completed.", flush=True)
                 finally:
                     page.context.close()
                 full = True
@@ -598,6 +608,7 @@ def run_portal(conn, uid, data):
     save(conn, uid, "portal", data)
     pending = issues + changes["review"]
     report(conn, uid, "portal", "review" if pending else "ok", pending)
+    return any(changes[action] for action in ("create", "update", "cancel"))
 
 
 def poll_portal(conn, uid):
@@ -610,6 +621,7 @@ def poll_portal(conn, uid):
     previous = current_state()
     if not previous:
         return
+    changed = None
     try:
         data = read(conn, uid, "portal")
         if data:
@@ -617,7 +629,7 @@ def poll_portal(conn, uid):
             if data.get("blocked") and previous in ("otp", "waiting"):
                 report(conn, uid, "portal", "reauth")
                 conn.commit()
-            run_portal(conn, uid, data)
+            changed = run_portal(conn, uid, data)
     except campus.SignInRequired:
         conn.rollback()
         report(conn, uid, "portal", "reauth")
@@ -625,9 +637,12 @@ def poll_portal(conn, uid):
         conn.rollback()
         report(conn, uid, "portal", "error")
     conn.commit()
+    if changed is not None:
+        print("Portal scan completed.", flush=True)
     current = current_state()
     if current != previous and {current, previous} & {"reauth", "error"}:
         warn_portal(current)
+    return changed
 
 
 def warn_portal(state):
@@ -640,14 +655,16 @@ def warn_portal(state):
         print("Portal updates resumed.", flush=True)
 
 
-def cycle():
+def cycle(*, portal=True, providers=True):
     with store.db() as conn:
         accounts = conn.execute("""SELECT account FROM sync_profile JOIN account ON account.id=sync_profile.account
             WHERE active=1 AND demo=0""").fetchall()
     for (uid,) in accounts:
         with LOCK, store.db() as conn:
-            poll_portal(conn, uid)
+            changed = portal and poll_portal(conn, uid)
             for name, run in (("moodle", run_feed), ("google", run_google)):
+                if not providers and not (name == "google" and changed):
+                    continue
                 try:
                     data = read(conn, uid, name)
                     if not data:
@@ -666,10 +683,23 @@ def cycle():
 
 
 def serve(stop):
+    # Measure from the start of each pass. Never catch up by replaying missed intervals.
+    next_portal = next_providers = time.monotonic()
+    requested = True
     while not stop.is_set():
-        WAKE.clear()
+        if requested:
+            WAKE.clear()
+            if stop.is_set():
+                break
+        now = time.monotonic()
+        portal = requested or now >= next_portal
+        providers = requested or now >= next_providers
+        if portal:
+            next_portal = now + PORTAL_INTERVAL
+        if providers:
+            next_providers = now + INTERVAL
         try:
-            cycle()
+            cycle(portal=portal, providers=providers)
         except Exception:
             print("Cloud cycle failed. Check private storage.", flush=True)
-        WAKE.wait(INTERVAL)
+        requested = WAKE.wait(max(0, min(next_portal, next_providers) - time.monotonic()))

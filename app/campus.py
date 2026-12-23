@@ -20,6 +20,10 @@ class SignInRequired(Exception):
     pass
 
 
+class InactivityNotice(SignInRequired):
+    """The portal explicitly attributed the sign-in prompt to inactivity."""
+
+
 def browser(engine):
     return engine.chromium.launch(executable_path=shutil.which("chromium-headless-shell"))
 
@@ -47,16 +51,21 @@ def fresh(browser, saved):
     return page
 
 
+def inactivity_notice(page):
+    return page.locator(".info-modal.system-modal:visible .body:visible").filter(has_text=EXPIRED)
+
+
 def login_prompt(page):
     # The portal can keep the protected URL and render several identical inactivity notices.
-    notice = page.locator(".info-modal.system-modal:visible .body:visible").filter(has_text=EXPIRED)
-    return page.locator("input[type=password]:visible").or_(notice).first
+    return page.locator("input[type=password]:visible").or_(inactivity_notice(page)).first
 
 
 def check_session(page):
     if not page.url.startswith(ROOT + "/"):
         raise ValueError("unexpected college origin")
     if page.url.startswith(ROOT + "/login") or login_prompt(page).is_visible():
+        if inactivity_notice(page).first.is_visible():
+            raise InactivityNotice()
         raise SignInRequired()
 
 

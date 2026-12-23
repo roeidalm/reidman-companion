@@ -21,9 +21,13 @@ class BrowserPortal(unittest.TestCase):
             status = 200
             notice = '<div class="system-modal info-modal"><div class="body">עבר זמן רב מאז השימוש האחרון במערכת. יש להתחבר מחדש</div></div>'
             normal = f"<h1>{campus.EXAMS}</h1><p>לא נמצאו נתונים</p>"
-            for html in (notice * 3, normal + notice, '<input type="password">'):
-                with self.assertRaises(campus.SignInRequired):
+            for html in (notice * 3, normal + notice):
+                with self.assertRaises(campus.InactivityNotice):
                     campus.exams(page)
+            html = '<input type="password">'
+            with self.assertRaises(campus.SignInRequired) as raised:
+                campus.exams(page)
+            self.assertNotIsInstance(raised.exception, campus.InactivityNotice)
             html = normal + notice.replace("עבר זמן רב", "מידע")
             self.assertEqual(campus.exams(page), ([], 0))
             status, html = 503, notice
