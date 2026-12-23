@@ -190,6 +190,7 @@ function week() {
 const ticketStates = { submitted: "ממתינה למענה", processing: "בטיפול", answered: "התקבל מענה", closed: "נסגרה" };
 const replyChannels = { app: "אפליקציית רידמן", email: "דוא״ל", phone: "טלפון", sms: "מסרון" };
 function replySource(source) {
+  if (source === "gmail") return "דוא״ל מרידמן · Gmail";
   if (source === "messages") return "הודעה אישית";
   if (source === "portal") return "בקשות שהוגשו";
   return "תיעוד ידני · " + (replyChannels[source.slice(7)] || "ערוץ אחר");
@@ -215,17 +216,21 @@ function tracking(draft) {
   if (!draft) return "";
   const inbox = state.cloud?.inbox;
   const history = draft.history || [];
-  const synced = draft.auto_tracking && state.cloud?.portal;
+  const gmail = state.cloud?.gmail;
+  const synced = draft.auto_tracking && (state.cloud?.portal || gmail);
   const records = history.map((entry) =>
     `<article class="reply"><div class="between"><b>${esc(replySource(entry.source))}</b>
     ${entry.state ? `<span class="tag">${ticketStates[entry.state]}</span>` : ""}</div>
     <small>נקלט ב־${israelTime(entry.seen)}</small>
     ${entry.body ? `<p class="ticket-content">${esc(entry.body)}</p>` : ""}</article>`).join("");
-  const auto = synced ? `<p>השרת בודק בקשות והודעות אישיות בפורטל לפי מספר הפנייה. אפשר לתעד תשובה שהתקבלה בערוץ אחר.</p>
+  const auto = synced ? `<p>השרת מחפש את מספר הפנייה ${[state.cloud?.portal && "בפורטל", gmail && "ב־Gmail"].filter(Boolean).join(" ו")}. אפשר לתעד תשובה שהתקבלה בערוץ אחר.</p>
+    ${!gmail ? '<a href="#connect">חיבור Gmail לתשובות מהמכללה</a>' : ""}
+    ${gmail?.checked ? `<small>בדיקת דוא״ל אחרונה ב־${israelTime(gmail.checked)}</small>` : ""}
+    ${gmail && !["ok","waiting"].includes(gmail.status) ? '<p class="course-note">בדיקת הדוא״ל לא הושלמה. <a href="#connect">בדיקת החיבור</a></p>' : ""}
     ${inbox?.status && inbox.status !== "ok" ? '<p class="course-note">בדיקת ההתכתבות לא הושלמה. ייתכנו תשובות נוספות בפורטל.</p>' : ""}
     ${inbox?.checked ? `<small>בדיקת פניות אחרונה ב־${israelTime(inbox.checked)}</small>` : ""}
-    <button class="secondary" data-action="portal-check">בדיקת תשובות עכשיו</button>` :
-    draft.state && draft.state !== "closed" && state.cloud?.portal ? "<small>מעקב ידני בלבד. לסריקת הפורטל נדרשת אסמכתה ייחודית של 3 עד 36 תווים הכוללת ספרה, באותיות לועזיות, ספרות ומקפים.</small>" : "";
+    <button class="secondary" data-action="reply-check">בדיקת תשובות עכשיו</button>` :
+    draft.state && draft.state !== "closed" && state.cloud ? "<small>מעקב ידני בלבד. למעקב אוטומטי נדרשת אסמכתה ייחודית של 3 עד 36 תווים הכוללת ספרה, באותיות לועזיות, ספרות ומקפים.</small>" : "";
   const manual = draft.delivery === "submitted" ? "" : `<form id="tracking" data-id="${draft.id}" class="stack">
     <h3>${draft.reference ? "עדכון ידני" : "יש לך אסמכתה מהמכללה?"}</h3>
     <label>מספר פנייה<input required maxlength="64" name="reference" autocomplete="off" ${draft.reference && history.length ? "readonly" : ""} value="${esc(draft.reference || "")}"></label>
@@ -239,7 +244,7 @@ function tracking(draft) {
     ${draft.reference ? `<b>מספר פנייה <bdi>${esc(draft.reference)}</bdi></b>` : ""}
     ${draft.attempted ? `<small>ניסיון שליחה ב־${israelTime(draft.attempted)}</small>` : ""}
     ${draft.delivery && !draft.reference ? `<p class="course-note">${draft.delivery === "acknowledged" ? "הטופס הציג אישור ללא מספר פנייה." : "לא ניתן לוודא אם הפנייה נקלטה."} השליחה החוזרת חסומה. יש לבדוק בפורטל או במייל ולהוסיף את האסמכתה שהתקבלה.</p>` : ""}
-    ${records || (draft.reference ? "<p>אין עדיין עדכון תואם מהפורטל.</p>" : "")}
+    ${records || (draft.reference ? "<p>אין עדיין עדכון תואם.</p>" : "")}
     ${state.cloud && (draft.state || draft.delivery) ? '<button class="secondary" data-action="record-reply">תיעוד תשובה שהתקבלה</button>' : ""}
     ${auto}${manual}</section>`;
 }
@@ -260,11 +265,29 @@ function previewForm(id, preview) {
     <label>כתובת המייל של חשבון Google המחובר<input name="email" type="email" dir="ltr" maxlength="254" required></label>
     <label>טלפון ללא מקפים<input name="phone" type="tel" dir="ltr" inputmode="numeric" required pattern="0[0-9]{8,9}"></label>
     <label>קמפוס<select name="campus" required>${options(data.campuses)}</select></label>${extras}
-    ${data.attachments ? `<small>לצירוף קבצים יש להשתמש ב${external("טופס הרשמי",help)} במקום לשלוח כאן.</small>` : ""}
+    ${data.attachments ? `<label>מסמך תומך (רשות)<input type="file" name="document" accept="${data.attachments.extensions.map(v=>"."+v).join(",")}"></label>
+      <small>קובץ אחד עד 2 מ״ב · <bdi>${esc(data.attachments.extensions.join(", "))}</bdi>. הקובץ יועבר למכללה בשם כללי בזמן השליחה בלבד. תוכן הקובץ והמידע המוטבע בו יועברו כפי שהם.</small>
+      <div id="file-approval" hidden><label class="consent"><input type="checkbox" name="approveFile"><span>אני מאשר/ת לצרף את הקובץ <bdi></bdi> לפנייה הזאת.</span></label></div>` : ""}
     <label class="consent"><input type="checkbox" name="consent" required><span>קראתי והסכמתי ל${external("מדיניות הפרטיות של רידמן","https://lp.reidman.co.il/privacypolicy")} לצורך שליחת הפנייה הזו.</span></label>
     <button>אישור ושליחה למכללה</button>
     <small>התצוגה תקפה לעשר דקות. שליחה זו פותחת פנייה אמיתית.</small></form>`);
-  $("#send-ticket").proof = preview.proof;
+  const form = $("#send-ticket");
+  form.proof = preview.proof;
+  if (data.attachments) {
+    const picker = form.elements.document, approve = form.elements.approveFile;
+    picker.onchange = () => {
+      const file = picker.files[0];
+      approve.checked = false;
+      approve.required = !!file;
+      form.elements.consent.checked = false;
+      $("#file-approval").hidden = !file;
+      $("#file-approval bdi").textContent = file?.name || "";
+      const valid = !file || (file.size && file.size <= data.attachments.max_bytes &&
+        data.attachments.extensions.includes(file.name.split(".").pop().toLowerCase()));
+      picker.setCustomValidity(valid ? "" : "יש לבחור קובץ מהסוגים הרשומים בגודל עד 2 מ״ב.");
+      if (!valid) picker.reportValidity();
+    };
+  }
 }
 function draftPanel(id) {
   const draft = state.drafts.find((d) => d.id === id);
@@ -284,7 +307,7 @@ function draftPanel(id) {
  ${connected && draft?.can_prepare ? '<button type="button" data-action="prepare-ticket">בדיקה לפני שליחה</button>' : ""}
  <button type="button" class="secondary" data-action="copy">העתקת נוסח</button>
  ${draft ? `<button type="button" class="plain danger" data-remove="${id}">מחיקה</button>` : ""}</div>
- ${connected && draft && !draft.can_prepare && !locked ? "<small>אם לא נבחרה סיבה, יש לבחור אותה ולשמור. למסלולים מיוחדים ולקבצים יש להמשיך בטופס הרשמי.</small>" : ""}
+ ${connected && draft && !draft.can_prepare && !locked ? "<small>אם לא נבחרה סיבה, יש לבחור אותה ולשמור. למסלולים מיוחדים יש להמשיך בטופס הרשמי.</small>" : ""}
  ${locked ? "" : external("פתיחת טופס הפניות של המכללה", help)}</form>${tracking(draft)}</div>
  <section class="panel"><div class="between"><h2>הפניות שלי</h2><button class="plain" data-action="new">＋ חדשה</button></div>
  <div class="list">${state.drafts.map((d) => `<button data-draft="${d.id}"><span>${esc(d.subject)}</span> <small>${ticketLabel(d)}${d.history?.length ? " · " + d.history.length + " עדכונים" : ""}</small></button>`).join("") || "אין עדיין טיוטות"}</div></section></div>`;
@@ -407,6 +430,7 @@ function connectionStatus(c) {
   return `${c.challenge ? `<form id="portal-code" class="stack"><label>קוד חד־פעמי שנשלח מהמכללה<input type="password" dir="ltr" inputmode="numeric" autocomplete="one-time-code" name="code" pattern="[0-9]{6}" maxlength="6" required></label><small>השרת ממתין עד ${until} לפי שעון ישראל. הקוד אינו נשמר.</small><button>אימות בפורטל</button></form>` :
     c.retry_login ? '<button data-action="portal-retry">ניסיון כניסה מחדש לפורטל</button>' : ""}
   ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
+  ${line("תשובות לפניות ב־Gmail", "gmail")}
   ${line("פורטל הסטודנטים", "portal")}${line("פעילויות בקורסי Moodle דרך הפורטל", "courses")}
   ${c.portal?.last_success ? `<small>עדכון מוצלח אחרון מהפורטל ב־${israelTime(c.portal.last_success)}</small>` : ""}
   ${c.portal?.next_check ? `<small>בדיקת הפורטל הבאה מתוכננת ל־${israelTime(c.portal.next_check)}</small>` : ""}
@@ -428,6 +452,10 @@ function connections() {
   <button>שמירה מוצפנת של הגדרות הלקוח</button></form></details>` : ""}
   <div class="actions">${c.client ? '<button data-action="google">חיבור חשבון Google</button>' : '<small>נדרשת הגדרת לקוח Google בשרת</small>'}
   <button class="secondary" data-action="check">בדיקה עכשיו</button></div>
+  ${c.client ? `<details id="gmail-setup"><summary>תשובות לפניות דרך Gmail (רשות)</summary>
+    <p>Google מבקשת הרשאת קריאה לכל תיבת הדואר. השרת מחפש כל 20 דקות הודעות מרידמן ב־90 הימים האחרונים, רק כשיש פניות פעילות עם אסמכתה. הוא קורא תוכן רק כשיש התאמה למספר בכותרת ושולח מאומת. התשובה נשמרת מוצפנת.</p>
+    <p>החיבור נפרד מהיומן. הוא לא מאפשר לשלוח, למחוק או לסמן הודעות כנקראו. אפשר לנתק אותו כאן בכל עת.</p>
+    <button class="secondary" data-action="gmail">${c.gmail ? "חידוש הרשאת Gmail" : "חיבור Gmail לקריאה"}</button></details>` : ""}
   <details><summary>חיבור מנוי יומן מ־Moodle</summary><form id="feed" class="stack">
   <p>במנוי לאירועים מסוגים שונים בחרו זיהוי לפי הכותרת. הקישור האישי יישמר מוצפן וישמש לעדכונים אוטומטיים. קורסים ללא אירוע בלוח לא יופיעו כאן.</p>
   <label>קישור לייצוא לוח השנה<input type="password" dir="ltr" autocomplete="off" name="url" maxlength="2048" required></label>
@@ -568,15 +596,20 @@ async function handleButton(b) {
     case "google":
       location.assign((await api("calendar/google/start", {})).url);
       break;
+    case "gmail":
+      location.assign((await api("calendar/google/start?provider=gmail", {})).url);
+      break;
     case "unlink":
-      if (confirm("להפסיק את החיבור ולמחוק את ההרשאה השמורה בשרת? האירועים יישארו ביומן.")) {
+      if (confirm(d.name === "gmail" ? "להפסיק את סריקת Gmail ולמחוק את ההרשאה מהשרת? תשובות שכבר נקלטו יישארו בפניות." : "להפסיק את החיבור ולמחוק את ההרשאה השמורה בשרת? האירועים יישארו ביומן.")) {
         await api("calendar/link/" + d.name, null, "DELETE");
         await refresh();
       }
       break;
     case "portal-check":
+    case "reply-check":
     case "check": {
-      const result = await api("calendar/check" + (d.action === "portal-check" ? "?portal_only=true" : ""), {});
+      const filter = d.action === "portal-check" ? "?portal_only=true" : d.action === "reply-check" ? "?replies_only=true" : "";
+      const result = await api("calendar/check" + filter, {});
       lastStatusCheck = 0;
       notify(result.queued ? "הבקשה נשלחה. זמני הבדיקות יתעדכנו בסיום." : "הבדיקה כבר מתבצעת.");
       break;
@@ -682,14 +715,29 @@ document.addEventListener("submit", async (ev) => {
           delete values[k];
         }
         if (values.consent !== "on" || !form.proof) break;
+        const file = values.document;
+        if (file?.name) {
+          if (values.approveFile !== "on") return;
+          const content = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onerror = reject;
+            reader.onload = () => resolve(reader.result.split(",")[1]);
+            reader.readAsDataURL(file);
+          });
+          if (form !== $("#send-ticket") || !form.elements.consent.checked ||
+              !form.elements.approveFile.checked || form.elements.document.files[0] !== file) return;
+          values.attachment = {extension:file.name.split(".").pop().toLowerCase(), content, confirmed:true};
+        }
+        delete values.document;
+        delete values.approveFile;
         button.textContent = "ממתינים לתשובת המכללה…";
         try {
           await api("drafts/" + id + "/send", {...values, proof:form.proof, confirm:true, consent:true, extras});
         } catch (e) {
           if (e.status === 401) throw e;
-          if (e.status === 422 || e.status === 429) {
+          if ([413, 422, 429].includes(e.status)) {
             button.textContent = "אישור ושליחה למכללה";
-            notify(e.status === 422 ? "בדקו את השדות ואת כתובת המייל של החשבון המחובר." : "הטופס בשימוש כרגע. נסו שוב בעוד רגע.");
+            notify(e.status === 429 ? "הטופס בשימוש כרגע. נסו שוב בעוד רגע." : "בדקו את סוג הקובץ וגודלו, את השדות ואת כתובת המייל של החשבון המחובר.");
             return;
           }
         }
@@ -837,7 +885,7 @@ window.addEventListener("hashchange", () => {
     canAccess = health.access;
     if (location.search === "?consent=failed") {
       history.replaceState(null, "", "/#connect");
-      notify("חיבור Google נכשל. יש לבחור בחשבון המתאים ולאשר גישה ליומן.");
+      notify("חיבור Google נכשל. יש לבחור בחשבון המתאים ולבדוק את ההרשאה המבוקשת ואת זמינות השירות.");
     }
     await refresh();
   } catch (err) {

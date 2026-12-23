@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
@@ -55,7 +56,8 @@ async def privacy(request: Request, call_next):
         return Response(status_code=403)
     if request.method not in ("GET", "HEAD"):
         size = request.headers.get("content-length", "0" if request.method == "DELETE" else "")
-        if not size.isdigit() or len(size) > 6 or int(size) > 524288:
+        upload = request.method == "POST" and re.fullmatch(r"/api/drafts/[a-f0-9]{32}/send", request.url.path)
+        if not size.isdigit() or len(size) > 7 or int(size) > (2850000 if upload else 524288):
             return Response(status_code=413)
     response = await call_next(request)
     response.headers.update(
@@ -504,7 +506,14 @@ def record_reply(draft_id: str, payload: ReceivedReply, uid=Depends(owner), conn
     return {"ok": True}
 
 
+class Attachment(Payload):
+    extension: Literal["doc", "docx", "pdf", "jpg", "png", "jpeg"]
+    content: str = Field(min_length=1, max_length=2796204)
+    confirmed: Literal[True]
+
+
 class Dispatch(Payload):
+    attachment: Attachment | None = None
     proof: str = Field(min_length=40, max_length=16000)
     consent: Literal[True]
     confirm: Literal[True]
@@ -542,9 +551,15 @@ def google_setup(payload: ClientSetup, uid=Depends(owner), conn=Depends(connecti
 
 
 @app.post("/api/calendar/google/start")
-def google_start(request: Request, response: Response, uid=Depends(owner), conn=Depends(connection)):
+def google_start(
+    request: Request,
+    response: Response,
+    uid=Depends(owner),
+    conn=Depends(connection),
+    provider: Literal["google", "gmail"] = "google",
+):
     try:
-        state, url = cloud.begin(conn, uid, request.headers.get("origin"))
+        state, url = cloud.begin(conn, uid, request.headers.get("origin"), provider=provider)
     except Exception:
         raise HTTPException(503) from None
     response.set_cookie("__Host-consent", state, secure=True, httponly=True, samesite="lax", max_age=600)
@@ -619,11 +634,13 @@ def portal_retry(uid=Depends(owner), conn=Depends(connection)):
 
 
 @app.delete("/api/calendar/link/{name}")
-def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn=Depends(connection)):
+def unlink(
+    name: Literal["google", "gmail", "moodle", "portal"], uid=Depends(owner), conn=Depends(connection)
+):
     with cloud.account_lock(uid):
         conn.execute("DELETE FROM integration WHERE account=? AND name=?", (uid, name))
-        if name == "google":
-            conn.execute("DELETE FROM consent WHERE account=?", (uid,))
+        if name in ("google", "gmail"):
+            conn.execute("DELETE FROM consent WHERE account=? AND provider=?", (uid, name))
         if name == "portal":
             conn.execute("DELETE FROM integration WHERE account=? AND name IN ('courses','inbox')", (uid,))
             conn.execute("DELETE FROM portal_request WHERE account=?", (uid,))
@@ -634,8 +651,10 @@ def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn
 
 
 @app.post("/api/calendar/check")
-def check(uid=Depends(owner), portal_only: bool = False):
-    names = {"portal"} if portal_only else scheduling.SOURCES
+def check(uid=Depends(owner), portal_only: bool = False, replies_only: bool = False):
+    names = (
+        {"portal", "gmail"} if replies_only else {"portal"} if portal_only else scheduling.SOURCES | {"gmail"}
+    )
     return {"ok": True, "queued": cloud.SCHEDULE.request(uid, names)}
 
 

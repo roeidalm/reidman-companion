@@ -1,5 +1,6 @@
 """Fictional college and accounts. Never send a request to a live college."""
 
+import base64
 import os
 import tempfile
 import unittest
@@ -146,6 +147,31 @@ class Service(unittest.TestCase):
         self.assertEqual(self.send().status_code, 503)
         self.click.assert_not_called()
         self.assertTrue(self.saved()["can_prepare"])
+
+    def test_attachment_only_after_consent_on_an_eligible_form(self):
+        data = b"%PDF-" + b"x" * (desk.MAX_FILE - 5)
+        attachment = dict(extension="pdf", content=base64.b64encode(data).decode(), confirmed=True)
+        self.assertEqual(self.send(attachment=attachment).status_code, 422)
+        self.model.return_value = dict(MODEL, attachments=dict(extensions=["pdf"], max_bytes=desk.MAX_FILE))
+        self.proof = self.user.post(self.path + "/prepare", json={}).json()["proof"]
+        for invalid in (
+            {"extension": "doc"},
+            {"confirmed": False},
+            {"content": "@@@"},
+            {"content": "ZmFrZQ=="},
+            {"content": base64.b64encode(data + b"x").decode()},
+        ):
+            self.assertEqual(self.send(attachment=attachment | invalid).status_code, 422)
+        self.fill.assert_not_called()
+        self.click.assert_not_called()
+        with patch.object(desk, "attach") as attach:
+            self.assertEqual(self.send(attachment=attachment).status_code, 200)
+            file = attach.call_args.args[1]
+            self.assertEqual(file["name"], "attachment.pdf")
+            self.assertEqual(file["buffer"], data)
+        self.assertNotIn("attachment", self.fill.call_args.args[2])
+        self.assertNotIn("attachment", self.saved())
+        self.click.assert_called_once()
 
     def test_inbox_updates_are_scoped_deduplicated_and_encrypted(self):
         self.send()

@@ -173,12 +173,20 @@ def deliver(conn, uid, key, payload):
         value = payload.extras.get(spec["key"], "")
         if (not value and spec["required"]) or (value and spec["options"] and value not in spec["options"]):
             raise HTTPException(422)
-    details = dict(payload.model_dump(exclude={"proof", "consent", "confirm"}), idNumber=personal)
+    try:
+        document = desk.attachment_buffer(model.get("attachments"), payload.attachment)
+    except ValueError:
+        raise HTTPException(422) from None
+    details = dict(
+        payload.model_dump(exclude={"proof", "consent", "confirm", "attachment"}), idNumber=personal
+    )
     with form_session() as page:
         actual = desk.inspect_form(page, row["category"])
         if actual != model:
             raise HTTPException(409)
         desk.fill(page, model, details, row["text"])
+        if document:
+            desk.attach(page, document)
         conn.execute("BEGIN IMMEDIATE")
         if (
             candidate(conn, uid, key)["digest"] != digest

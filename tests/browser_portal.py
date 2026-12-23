@@ -163,6 +163,8 @@ class BrowserPortal(unittest.TestCase):
                      <select id="form-field-mainSubject"><option>תמיכה טכנית</option></select>
                      <select id="form-field-subSubject"><option>אפליקציה</option></select>
                      <textarea id="form-field-description" required></textarea>
+                     <label for="form-field-fileUploadingField">PDF, jpg</label>
+                     <input type="file" id="form-field-fileUploadingField" name="form_fields[fileUploadingField]" data-maxsize="2">
                      <button type="submit">שליחה</button>
                      <output class="elementor-message-success" hidden>מספר הפנייה: CASE-3456</output>
                      {"".join('<input required id="form-field-' + name + '">' for name in desk.IDENTITY)}
@@ -180,6 +182,8 @@ class BrowserPortal(unittest.TestCase):
                 "Sample",
             )
             self.assertFalse(page.locator("output").is_visible())
+            self.assertEqual(details["attachments"]["extensions"], ["pdf", "jpg"])
+            desk.attach(page, dict(name="attachment.pdf", mimeType="application/pdf", buffer=b"%PDF-fiction"))
             source = page.locator('input[type="hidden"]')
             source.evaluate("e=>e.value='12'")
             with self.assertRaises(desk.FormChanged):
@@ -286,7 +290,13 @@ class BrowserPortal(unittest.TestCase):
                         json=dict(
                             description="Example",
                             proof="mock",
-                            form=dict(topic="Support", reason="App", campuses=["Example"], extras=[]),
+                            form=dict(
+                                topic="Support",
+                                reason="App",
+                                campuses=["Example"],
+                                extras=[],
+                                attachments=dict(extensions=["pdf"], max_bytes=desk.MAX_FILE),
+                            ),
                         )
                     )
                 elif path == "api/drafts/review/send":
@@ -341,11 +351,23 @@ class BrowserPortal(unittest.TestCase):
             form.locator("select").select_option(label="Example")
             form.locator("button").click()
             self.assertFalse(dispatches)
-            form.locator("input[type=checkbox]").check()
+            file = dict(name="private.pdf", mimeType="application/pdf", buffer=b"%PDF-sample")
+            form.locator("input[type=file]").set_input_files(file)
+            form.locator("[name=approveFile]").check()
+            form.locator("[name=consent]").check()
+            form.locator("input[type=file]").set_input_files(dict(file, name="replacement.pdf"))
+            self.assertFalse(form.locator("[name=approveFile]").is_checked())
+            self.assertFalse(form.locator("[name=consent]").is_checked())
+            form.locator("[name=consent]").check()
+            form.locator("button").click()
+            self.assertFalse(dispatches)
+            form.locator("[name=approveFile]").check()
             form.locator("button").click()
             page.get_by_text("CASE-3456", exact=True).wait_for()
             self.assertEqual(len(dispatches), 1)
             self.assertTrue(dispatches[0]["consent"])
+            self.assertTrue(dispatches[0]["attachment"]["confirmed"])
+            self.assertNotIn("replacement.pdf", str(dispatches))
             self.assertEqual(page.locator(".reply .ticket-content").inner_text(), "<b>Sample reply</b>")
             self.assertFalse(page.locator(".reply .ticket-content b").count())
             page.locator('[data-action="record-reply"]').click()

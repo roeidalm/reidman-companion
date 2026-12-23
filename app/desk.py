@@ -1,6 +1,10 @@
 """Reidman's public student form. No session reuse or private endpoints."""
 
+import base64
+import binascii
+import io
 import re
+import zipfile
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -12,6 +16,15 @@ FORM = f"https://land.reidman.co.il/service-ticket/?source={FORM_SOURCE}"
 POLICY = "https://lp.reidman.co.il/privacypolicy"
 ORIGIN = "https://land.reidman.co.il"
 IDENTITY = ("firstName", "lastName", "email", "phone", "idNumber")
+MAX_FILE = 2 * 1024 * 1024
+FILE_TYPES = {
+    "pdf": ("application/pdf", b"%PDF-"),
+    "jpg": ("image/jpeg", b"\xff\xd8\xff"),
+    "jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+    "png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+    "doc": ("application/msword", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
+    "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK\x03\x04"),
+}
 EXTRAS = {"fieldOfStudy": "מסלול", "academicYear": "שנה אקדמית", "courseName": "שם הקורס"}
 # Select by the exact visible college label, never by a positional index on the site.
 SUBJECTS = {
@@ -184,6 +197,54 @@ def choices(page, key):
     )
 
 
+def attachment_options(page):
+    upload = field(page, "fileUploadingField")
+    if not upload.evaluate("""e=>e.name==='form_fields[fileUploadingField]' &&
+        e.type==='file' && !e.disabled && !e.multiple && e.dataset.maxsize==='2'"""):
+        raise FormChanged()
+    label = page.locator('label[for="form-field-fileUploadingField"]').inner_text().lower()
+    kinds = [ext for ext in FILE_TYPES if re.search(rf"\b{ext}\b", label)]
+    if not kinds:
+        raise FormChanged()
+    return dict(extensions=kinds, max_bytes=MAX_FILE)
+
+
+def attachment_buffer(options, attachment):
+    if not attachment:
+        return None
+    ext = attachment.extension
+    if not options or ext not in options["extensions"] or ext not in FILE_TYPES:
+        raise ValueError()
+    try:
+        data = base64.b64decode(attachment.content, validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError() from None
+    mime, signature = FILE_TYPES[ext]
+    if len(data) > min(MAX_FILE, options["max_bytes"]) or not data.startswith(signature):
+        raise ValueError()
+    if ext == "docx":
+        # Inspect only the package directory. Never extract or run an attachment.
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as package:
+                names = set(package.namelist())
+                if not {"[Content_Types].xml", "word/document.xml"} <= names or any(
+                    name.lower().endswith("vbaproject.bin") for name in names
+                ):
+                    raise ValueError()
+        except (zipfile.BadZipFile, UnicodeError, NotImplementedError):
+            raise ValueError() from None
+    return dict(name=f"attachment.{ext}", mimeType=mime, buffer=data)
+
+
+def attach(page, document):
+    upload = field(page, "fileUploadingField")
+    upload.set_input_files(document)
+    if upload.evaluate("e=>[...e.files].map(f=>[f.name,f.size])") != [
+        [document["name"], len(document["buffer"])]
+    ] or not upload.evaluate("e=>e.validity.valid"):
+        raise FormChanged()
+
+
 def inspect_form(page, category):
     pair = labels(category)
     if not pair:
@@ -222,11 +283,18 @@ def inspect_form(page, category):
         reason=pair[1],
         campuses=choices(page, "campus"),
         extras=extras,
-        attachments="fileUploadingField" in fields,
+        attachments=attachment_options(page) if "fileUploadingField" in fields else None,
     )
 
 
+def hold(route):
+    route.abort()
+
+
 def fill(page, model, contact, description):
+    # Block background uploads while filling. Only submit() after the durable
+    # dispatch record can release the completed request.
+    page.route("**/*", hold)
     for key in IDENTITY:
         field(page, key).fill(contact[key])
     field(page, "campus").select_option(label=contact["campus"])
@@ -282,7 +350,21 @@ def refs(text):
 def submit(page):
     # Exactly one click. Navigation failures and unrecognised success messages
     # leave an unresolved dispatch. No repeated clicks or background resends.
-    check_form(page).click(timeout=7000)
+    button = check_form(page)
+    sent = False
+
+    def once(route):
+        nonlocal sent
+        req = route.request
+        if not sent and req.method == "POST" and req.url == ORIGIN + "/wp-admin/admin-ajax.php":
+            sent = True
+            route.fallback()
+        else:
+            route.abort()
+
+    page.unroute("**/*", hold)
+    page.route("**/*", once)
+    button.click(timeout=7000)
     confirmation = page.locator("#teacher_ticket_form .elementor-message-success:visible")
     confirmation.first.wait_for(timeout=18000)
     if not origin_ok(page.url) or confirmation.count() != 1:
