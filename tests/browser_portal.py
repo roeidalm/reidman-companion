@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from playwright.sync_api import sync_playwright
 
-from app import campus
+from app import campus, desk, tickets
 from app.topics import TOPICS
 
 
@@ -149,6 +149,70 @@ class BrowserPortal(unittest.TestCase):
             self.assertEqual(len([url for url in viewed if "view.php" in url]), 2)
             browser.close()
 
+    def test_offline_ticket_submission_receipt_and_warnings(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            page = campus.fresh(browser, {})
+
+            def respond(route):
+                html = f"""<form id="teacher_ticket_form" method="post" onsubmit="event.preventDefault();
+                     document.querySelector('output').hidden=false">
+                     <a href="{desk.POLICY}">מדיניות הפרטיות</a>
+                     <select id="form-field-campus"><option>Example</option></select>
+                     <select id="form-field-mainSubject"><option>תמיכה טכנית</option></select>
+                     <select id="form-field-subSubject"><option>אפליקציה</option></select>
+                     <textarea id="form-field-description" required></textarea>
+                     <button type="submit">שליחה</button>
+                     <output class="elementor-message-success" hidden>מספר הפנייה: CASE-3456</output>
+                     {"".join('<input required id="form-field-' + name + '">' for name in desk.IDENTITY)}
+                     </form>"""
+                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+
+            page.context.route("**/*", respond)
+            page.goto(desk.FORM)
+            details = desk.inspect_form(page, "support:יישומון")
+            desk.fill(
+                page,
+                details,
+                dict.fromkeys(desk.IDENTITY, "Example") | {"campus": "Example", "extras": {}},
+                "Sample",
+            )
+            self.assertFalse(page.locator("output").is_visible())
+            self.assertEqual(desk.submit(page), "CASE-3456")
+            page.evaluate("document.body.prepend('A problem was detected')")
+            with self.assertRaises(desk.FormChanged):
+                desk.check_form(page)
+            browser.close()
+
+    def test_private_reply_from_reading_pane(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            page = campus.fresh(browser, {})
+
+            def respond(route):
+                title = "מענה לפנייה מספר TEST-345"
+                html = f"""<div class="messages"><mat-button-toggle class="mat-button-toggle-checked">הודעות אישיות</mat-button-toggle>
+                    <div class="list"><div class="item"><div class="message">
+                    <div class="title">{title}</div><div class="title">Different subject</div></div></div></div>
+                    <div class="view"><div class="title">{title}</div><div class="body">Sample answer</div></div></div>"""
+                if route.request.url.endswith("/forumappeal"):
+                    html = """<h2>בקשות שהוגשו</h2><div class="student-forum-appeal"><div class="list-wrapper">
+                        <r-collapse>מספר פנייה TEST-345<br>סטטוס: בטיפול</r-collapse>
+                        <r-collapse>מספר פנייה TEST-346<br>סטטוס: נסגרה</r-collapse></div></div>"""
+                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html)
+
+            page.context.route("**/*", respond)
+            records, errors = tickets.inbox(page, {"TEST-345": "key"})
+            self.assertEqual(errors, 0)
+            self.assertEqual(
+                records,
+                [
+                    ("TEST-345", "portal", "processing", ""),
+                    ("TEST-345", "messages", "answered", "Sample answer"),
+                ],
+            )
+            browser.close()
+
     def test_companion_on_mobile(self):
         with sync_playwright() as engine:
             browser = campus.browser(engine)
@@ -157,6 +221,15 @@ class BrowserPortal(unittest.TestCase):
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             draft = dict(id="test", category="support", subject="Example", body="Body", state=None)
+            review = dict(
+                id="review",
+                category="support:יישומון",
+                subject="App",
+                body="Example",
+                state=None,
+                can_prepare=True,
+            )
+            dispatches = []
             event = dict(
                 id="lesson",
                 title="Example",
@@ -179,7 +252,7 @@ class BrowserPortal(unittest.TestCase):
                 courses=[dict(id="17", name="Example <mark>course</mark>", deadlines=0, undated=1)],
                 cloud=cloud,
                 changes=[change],
-                drafts=[draft],
+                drafts=[draft, review],
                 topics=TOPICS,
                 grants=[],
                 calendar_links={},
@@ -193,6 +266,26 @@ class BrowserPortal(unittest.TestCase):
                     route.fulfill(json=home)
                 elif path == "api/calendar/status":
                     route.fulfill(json=cloud)
+                elif path == "api/drafts/review/prepare":
+                    route.fulfill(
+                        json=dict(
+                            description="Example",
+                            proof="mock",
+                            form=dict(topic="Support", reason="App", campuses=["Example"], extras=[]),
+                        )
+                    )
+                elif path == "api/drafts/review/send":
+                    dispatches.append(route.request.post_data_json)
+                    review.update(
+                        delivery="submitted",
+                        state="submitted",
+                        can_prepare=False,
+                        reference="CASE-3456",
+                        history=[
+                            dict(source="messages", seen=100, body="<b>Sample reply</b>", state="answered")
+                        ],
+                    )
+                    route.fulfill(json=dict(result="submitted"))
                 elif path == "api/drafts/test/tracking":
                     draft.update(route.request.post_data_json)
                     route.fulfill(json={"ok": True})
@@ -214,7 +307,24 @@ class BrowserPortal(unittest.TestCase):
             self.assertEqual(page.locator(".directory mark").count(), 0)
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
             page.locator('nav a[href="#drafts"]').click()
-            page.locator("[data-draft]").click()
+            page.locator('[data-draft="review"]').click()
+            page.locator('[data-action="prepare-ticket"]').click()
+            form = page.locator("#send-ticket")
+            for name, value in dict(
+                firstName="Sample", lastName="User", email="sample@companion.invalid", phone="03" + "1" * 7
+            ).items():
+                form.locator(f"[name={name}]").fill(value)
+            form.locator("select").select_option(label="Example")
+            form.locator("button").click()
+            self.assertFalse(dispatches)
+            form.locator("input[type=checkbox]").check()
+            form.locator("button").click()
+            page.get_by_text("CASE-3456", exact=True).wait_for()
+            self.assertEqual(len(dispatches), 1)
+            self.assertTrue(dispatches[0]["consent"])
+            self.assertEqual(page.locator(".reply .ticket-content").inner_text(), "<b>Sample reply</b>")
+            self.assertFalse(page.locator(".reply .ticket-content b").count())
+            page.locator('[data-draft="test"]').click()
             page.locator("#tracking input").fill("sample")
             page.locator("#tracking button").first.click()
             page.locator("#draft input:disabled").wait_for(state="attached")

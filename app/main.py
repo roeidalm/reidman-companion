@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from . import cloud, ingest, scheduling, store
+from . import cloud, ingest, scheduling, store, tickets
 from .calendar import snapshot
 from .topics import TOPICS, valid_topic
 
@@ -178,12 +178,7 @@ def home(who=Depends(user), conn=Depends(connection)):
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_link'").fetchone():
         for row in conn.execute("SELECT id,remote,pending FROM sync_link WHERE account=?", (uid,)):
             managed[row["id"]] = "linked" if row["remote"] and not row["pending"] else "pending"
-    drafts = conn.execute(
-        """SELECT d.id,category,subject,body,t.reference,t.state,t.updated AS tracked_at
-        FROM draft d LEFT JOIN ticket t USING(account,id) WHERE d.account=?
-        ORDER BY coalesce(t.updated,d.updated) DESC""",
-        (uid,),
-    )
+    drafts = tickets.listing(conn, uid)
     grants = conn.execute(
         """SELECT substr(digest,1,24) AS id,expires,coalesce(label,'') AS label,coalesce(category,'all') AS category
         FROM grant_key LEFT JOIN agent_policy USING(digest)
@@ -198,7 +193,7 @@ def home(who=Depends(user), conn=Depends(connection)):
         "courses": directory,
         "events": store.events(conn, uid),
         "calendar_links": managed,
-        "drafts": [dict(row) for row in drafts],
+        "drafts": drafts,
         "grants": [dict(row) for row in grants],
         "changes": store.changes(conn, uid),
     }
@@ -269,9 +264,12 @@ def export(event_id: str | None = None, who=Depends(user), conn=Depends(connecti
 def save(payload: Draft, draft_id: str | None = None, who=Depends(user), conn=Depends(connection)):
     if not valid_topic(payload.category):
         raise HTTPException(422)
-    fields = (payload.category, payload.subject, payload.body, store.now(), who["id"])
-    if draft_id is None:
+    is_new = draft_id is None
+    if is_new:
         draft_id = store.new_id()
+    subject, body = tickets.draft_fields(conn, who["id"], draft_id, payload.subject, payload.body)
+    fields = (payload.category, subject, body, store.now(), who["id"])
+    if is_new:
         conn.execute(
             "INSERT INTO draft(category,subject,body,updated,account,id) VALUES(?,?,?,?,?,?)",
             (*fields, draft_id),
@@ -279,7 +277,8 @@ def save(payload: Draft, draft_id: str | None = None, who=Depends(user), conn=De
     elif not conn.execute(
         """UPDATE draft SET category=?,subject=?,body=?,updated=?
                       WHERE account=? AND id=? AND NOT EXISTS (
-                          SELECT 1 FROM ticket t WHERE t.account=draft.account AND t.id=draft.id)""",
+                          SELECT 1 FROM ticket t WHERE t.account=draft.account AND t.id=draft.id)
+                      AND NOT EXISTS(SELECT 1 FROM dispatch a WHERE a.account=draft.account AND a.id=draft.id)""",
         (*fields, draft_id),
     ).rowcount:
         raise HTTPException(404)
@@ -288,11 +287,25 @@ def save(payload: Draft, draft_id: str | None = None, who=Depends(user), conn=De
 
 class Tracking(Payload):
     reference: str = Field(min_length=1, max_length=64)
-    state: Literal["submitted", "answered", "closed"]
+    state: Literal["submitted", "processing", "answered", "closed"]
 
 
 @app.post("/api/drafts/{draft_id}/tracking")
 def track(draft_id: str, payload: Tracking, who=Depends(user), conn=Depends(connection)):
+    uid = who["id"]
+    conn.execute("BEGIN IMMEDIATE")
+    if conn.execute(
+        """SELECT 1 FROM dispatch WHERE account=? AND id=? AND result='submitted'""", (uid, draft_id)
+    ).fetchone():
+        raise HTTPException(409)
+    if conn.execute(
+        "SELECT 1 FROM ticket WHERE account=? AND id!=? AND upper(reference)=upper(?)",
+        (uid, draft_id, payload.reference),
+    ).fetchone():
+        raise HTTPException(409)
+    conn.execute(
+        """DELETE FROM ticket WHERE account=? AND id=? AND reference<>?""", (uid, draft_id, payload.reference)
+    )
     if not conn.execute(
         """INSERT INTO ticket(account,id,reference,state,updated)
         SELECT account,id,?,?,? FROM draft WHERE account=? AND id=?
@@ -306,6 +319,10 @@ def track(draft_id: str, payload: Tracking, who=Depends(user), conn=Depends(conn
 
 @app.delete("/api/drafts/{draft_id}/tracking")
 def untrack(draft_id: str, who=Depends(user), conn=Depends(connection)):
+    if conn.execute(
+        "SELECT 1 FROM dispatch WHERE account=? AND id=? AND result='submitted'", (who["id"], draft_id)
+    ).fetchone():
+        raise HTTPException(409)
     if not conn.execute("DELETE FROM ticket WHERE account=? AND id=?", (who["id"], draft_id)).rowcount:
         raise HTTPException(404)
     return {"ok": True}
@@ -313,7 +330,11 @@ def untrack(draft_id: str, who=Depends(user), conn=Depends(connection)):
 
 @app.delete("/api/drafts/{draft_id}")
 def discard(draft_id: str, who=Depends(user), conn=Depends(connection)):
-    if not conn.execute("DELETE FROM draft WHERE account=? AND id=?", (who["id"], draft_id)).rowcount:
+    if not conn.execute(
+        """DELETE FROM draft WHERE account=? AND id=? AND NOT EXISTS
+    (SELECT 1 FROM dispatch a WHERE a.account=draft.account AND a.id=draft.id AND a.started>?)""",
+        (who["id"], draft_id, store.now() - 90),
+    ).rowcount:
         raise HTTPException(404)
     return {"ok": True}
 
@@ -461,6 +482,30 @@ def owner(who=Depends(user), conn=Depends(connection)):
     return who["id"]
 
 
+class Dispatch(Payload):
+    proof: str = Field(min_length=40, max_length=16000)
+    consent: Literal[True]
+    confirm: Literal[True]
+    firstName: str = Field(min_length=1, max_length=70, pattern=r"^[^<>\x00-\x1f]+$")
+    lastName: str = Field(min_length=1, max_length=70, pattern=r"^[^<>\x00-\x1f]+$")
+    email: str = Field(max_length=254, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    phone: str = Field(pattern=r"^0[0-9]{8,9}$")
+    campus: str = Field(min_length=1, max_length=65)
+    extras: dict[str, str] = Field(default_factory=dict, max_length=3)
+
+
+@app.post("/api/drafts/{draft_id}/prepare")
+def prepare_send(draft_id: str, uid=Depends(owner), conn=Depends(connection)):
+    return tickets.prepare(conn, uid, draft_id)
+
+
+@app.post("/api/drafts/{draft_id}/send")
+def deliver(draft_id: str, payload: Dispatch, uid=Depends(owner), conn=Depends(connection)):
+    if any(len(v) > 140 or "\n" in v for v in payload.extras.values()):
+        raise HTTPException(422)
+    return tickets.deliver(conn, uid, draft_id, payload)
+
+
 class ClientSetup(Payload):
     client_secret: str = Field(min_length=20, max_length=200)
 
@@ -558,7 +603,7 @@ def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn
         if name == "google":
             conn.execute("DELETE FROM consent WHERE account=?", (uid,))
         if name == "portal":
-            conn.execute("DELETE FROM integration WHERE account=? AND name='courses'", (uid,))
+            conn.execute("DELETE FROM integration WHERE account=? AND name IN ('courses','inbox')", (uid,))
             conn.execute("DELETE FROM portal_request WHERE account=?", (uid,))
             with cloud.CHALLENGE_LOCK:
                 cloud.RETRY.discard(uid)

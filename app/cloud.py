@@ -17,7 +17,7 @@ from queue import Empty, Queue
 import jwt
 from cryptography.fernet import Fernet
 
-from . import academic, campus, ingest, store, sync
+from . import academic, campus, ingest, store, sync, tickets
 from .scheduling import Scheduler, account_lock
 
 SCHEMA = (
@@ -73,6 +73,7 @@ def initialize():
             raise ValueError("Invalid public origin")
         with store.db() as conn:
             conn.executescript(SCHEMA)
+            tickets.encrypt_existing(conn)
             if "origin" not in [r["name"] for r in conn.execute("PRAGMA table_info(consent)")]:
                 conn.execute("ALTER TABLE consent ADD COLUMN origin TEXT")
             if "next_check" not in [r["name"] for r in conn.execute("PRAGMA table_info(integration)")]:
@@ -565,11 +566,12 @@ def run_portal(conn, uid, data):
     coverage = data.get("coverage", {})
     incomplete = coverage.get("gap", 0) > 0 and "directory" not in data
     full = retry or incomplete or started - data.get("last_full", 0) >= 6 * 3600
+    wanted = tickets.targets(conn, uid)
     with sync_playwright() as engine:
         browser = campus.browser(engine)
         try:
             try:
-                scan = campus.scan(browser, data, full)
+                scan = campus.scan(browser, dict(data, _tracking=wanted) if wanted else data, full)
             except campus.SignInRequired as exc:
                 if isinstance(exc, campus.InactivityNotice):
                     print("Portal displayed an inactivity notice.", flush=True)
@@ -597,7 +599,7 @@ def run_portal(conn, uid, data):
                 finally:
                     page.context.close()
                 full = True
-                scan = campus.scan(browser, data, full)
+                scan = campus.scan(browser, dict(data, _tracking=wanted) if wanted else data, full)
         finally:
             browser.close()
     saved, rows, issues, today, through, stats = scan
@@ -627,6 +629,11 @@ def run_portal(conn, uid, data):
             "error" if stats.get("course_failed") else "review" if stats["course_issues"] else "ok",
             stats["course_issues"],
         )
+    incoming = stats.pop("_inbox", None)
+    if incoming is not None:
+        records, failures = incoming
+        tickets.persist(conn, uid, wanted, records)
+        report(conn, uid, "inbox", "error" if failures == 2 else "review" if failures else "ok", failures)
     coverage.update(stats, last_success=store.now())
     data.update(saved, coverage=coverage)
     data.pop("blocked", None)

@@ -187,38 +187,86 @@ function week() {
  </aside></div><details><summary>כל המועדים בלוח</summary>
  <div class="list">${current.map((e) => `<button data-day="${e.start.slice(0, 10)}">${esc(e.title)} · ${kinds[e.kind]} <bdi>${e.start.slice(0, 10)} · ${time(e.start)}</bdi></button>`).join("") || "אין אירועים"}</div></details>`;
 }
-const ticketStates = { submitted: "ממתינה למענה", answered: "התקבל מענה", closed: "נסגרה" };
+const ticketStates = { submitted: "ממתינה למענה", processing: "בטיפול", answered: "התקבל מענה", closed: "נסגרה" };
+const deliveryLabels = { submitted: "התקבלה אסמכתה", unknown: "נדרש בירור", acknowledged: "ממתינה לאסמכתה" };
+function ticketLabel(d) {
+  return ticketStates[d.state] || deliveryLabels[d.delivery] || "טיוטה";
+}
 function tracking(draft) {
   if (!draft) return "";
-  return `<form id="tracking" data-id="${draft.id}" class="panel stack">
-    <h2>מעקב אישי</h2>
-    <p>לאחר השליחה באתר המכללה אפשר לשמור כאן אסמכתה ולעדכן את המצב ידנית. אין בדיקה אוטומטית מול המכללה.</p>
-    <label>אסמכתה מהמכללה<input required maxlength="64" name="reference" autocomplete="off" value="${esc(draft.reference || "")}"></label>
+  const inbox = state.cloud?.inbox;
+  const history = draft.history || [];
+  const synced = draft.state && state.cloud?.portal;
+  const records = history.map((entry) =>
+    `<article class="reply"><div class="between"><b>${entry.source === "messages" ? "הודעה אישית" : "בקשות שהוגשו"}</b>
+    ${entry.state ? `<span class="tag">${ticketStates[entry.state]}</span>` : ""}</div>
+    <small>נקלט ב־${israelTime(entry.seen)}</small>
+    ${entry.body ? `<p class="ticket-content">${esc(entry.body)}</p>` : ""}</article>`).join("");
+  const auto = synced ? `<p>השרת בודק בקשות והודעות אישיות בסריקות הפורטל ומציג רק התאמות עם מספר פנייה מפורש. תשובות שמגיעות רק למייל או לטלפון אינן מופיעות כאן.</p>
+    ${inbox?.status && inbox.status !== "ok" ? '<p class="course-note">בדיקת ההתכתבות לא הושלמה. ייתכנו תשובות נוספות בפורטל.</p>' : ""}
+    ${inbox?.checked ? `<small>בדיקת פניות אחרונה ב־${israelTime(inbox.checked)}</small>` : ""}
+    <button class="secondary" data-action="portal-check">בדיקת תשובות עכשיו</button>` : "";
+  const manual = draft.delivery === "submitted" ? "" : `<form id="tracking" data-id="${draft.id}" class="stack">
+    <h3>${draft.reference ? "עדכון ידני" : "יש לך אסמכתה מהמכללה?"}</h3>
+    <label>מספר פנייה<input required maxlength="64" name="reference" autocomplete="off" value="${esc(draft.reference || "")}"></label>
     <label>מצב הפנייה<select name="state">${Object.entries(ticketStates).map(([key, label]) =>
       `<option value="${key}" ${draft.state === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-    ${draft.tracked_at ? `<small>עודכן ידנית ב־${israelTime(draft.tracked_at)}</small>` : ""}
     <div class="actions"><button>שמירת מעקב</button>
-    ${draft.state ? '<button class="plain" type="button" data-action="untrack">חזרה לטיוטה</button>' : ""}</div>
-    </form>`;
+    ${draft.state ? `<button class="plain" type="button" data-action="untrack">${draft.delivery ? "הסרת מעקב" : "חזרה לטיוטה"}</button>` : ""}</div>
+  </form>`;
+  return `<section id="tracking-panel" class="panel stack">
+    <div class="between"><h2>מעקב ותשובות</h2><span class="tag">${ticketLabel(draft)}</span></div>
+    ${draft.reference ? `<b>מספר פנייה <bdi>${esc(draft.reference)}</bdi></b>` : ""}
+    ${draft.attempted ? `<small>ניסיון שליחה ב־${israelTime(draft.attempted)}</small>` : ""}
+    ${draft.delivery && !draft.reference ? `<p class="course-note">${draft.delivery === "acknowledged" ? "הטופס הציג אישור ללא מספר פנייה." : "לא ניתן לוודא אם הפנייה נקלטה."} השליחה החוזרת חסומה. יש לבדוק בפורטל או במייל ולהוסיף את האסמכתה שהתקבלה.</p>` : ""}
+    ${records || (draft.reference ? "<p>אין עדיין עדכון תואם מהפורטל.</p>" : "")}
+    ${auto}${manual}</section>`;
+}
+function previewForm(id, preview) {
+  const data = preview.form;
+  const options = (values) => '<option value="">בחירה</option>' + values.map(v=>`<option>${esc(v)}</option>`).join("");
+  const extras = data.extras.map((item) => {
+    const name = `name="extra_${esc(item.key)}" ${item.required ? "required" : ""}`;
+    return `<label>${esc(item.label)}${item.required ? "" : " (רשות)"}
+      ${item.options.length ? `<select ${name}>${options(item.options)}</select>` : `<input ${name} maxlength="140">`}</label>`;
+  }).join("");
+  show(`<form class="stack" id="send-ticket" data-id="${id}" autocomplete="off">
+    <h2>שליחה למזכירות הסטודנטים</h2>
+    <div><b>${esc(data.topic)} · ${esc(data.reason)}</b><p class="ticket-content">${esc(preview.description)}</p></div>
+    <p>הפנייה תישלח דרך הטופס של רידמן עם תעודת הזהות של חשבון הפורטל ופרטי הקשר שלמטה. פרטי הקשר אינם נשמרים כאן.</p>
+    <div class="ticket-pair"><label>שם פרטי<input name="firstName" required maxlength="70"></label>
+      <label>שם משפחה<input name="lastName" required maxlength="70"></label></div>
+    <label>כתובת המייל של חשבון Google המחובר<input name="email" type="email" dir="ltr" maxlength="254" required></label>
+    <label>טלפון ללא מקפים<input name="phone" type="tel" dir="ltr" inputmode="numeric" required pattern="0[0-9]{8,9}"></label>
+    <label>קמפוס<select name="campus" required>${options(data.campuses)}</select></label>${extras}
+    ${data.attachments ? `<small>לצירוף קבצים יש להשתמש ב${external("טופס הרשמי",help)} במקום לשלוח כאן.</small>` : ""}
+    <label class="consent"><input type="checkbox" name="consent" required><span>קראתי והסכמתי ל${external("מדיניות הפרטיות של רידמן","https://lp.reidman.co.il/privacypolicy")} לצורך שליחת הפנייה הזו.</span></label>
+    <button>אישור ושליחה למכללה</button>
+    <small>התצוגה תקפה לעשר דקות. שליחה זו פותחת פנייה אמיתית.</small></form>`);
+  $("#send-ticket").proof = preview.proof;
 }
 function draftPanel(id) {
   const draft = state.drafts.find((d) => d.id === id);
-  main.innerHTML = `<h1>פניות למכללה</h1><p>הטיוטה נשארת כאן. אפשר להעתיק את הנוסח ולהשלים את השליחה בטופס הרשמי.</p>
+  const locked = draft?.state || draft?.delivery;
+  const connected = !!state.cloud?.portal;
+  main.innerHTML = `<h1>פניות למכללה</h1><p>${connected ? "בחרו סיבה ושמרו טיוטה כדי לבדוק את אפשרויות השליחה. לפני שליחה יוצגו פרטי הפנייה לאישור." : "אפשר להכין טיוטה ולהשלים את השליחה בטופס הרשמי."}</p>
  <div class="layout"><div class="stack"><form id="draft" data-id="${id || ""}" class="panel stack">
- <h2>${draft?.state ? "נוסח הפנייה" : draft ? "עריכת טיוטה" : "פנייה חדשה"}</h2>
+ <h2>${locked ? "נוסח הפנייה" : draft ? "עריכת טיוטה" : "פנייה חדשה"}</h2>
  <label>תחום<select name="category">${Object.entries(state.topics)
    .map(([key, [label]]) => `<option value="${esc(key)}">${esc(label)}</option>`)
    .join("")}</select></label>
  <label id="sub-label">סיבת הפנייה<select name="sub"></select></label>
  <label>נושא<input name="subject" required maxlength="120" value="${esc(draft?.subject || "")}"></label>
  <label>תוכן הפנייה<textarea name="body" required maxlength="3000" rows="5">${esc(draft?.body || "")}</textarea></label>
- <small>בגרסת הניסוי אין לכלול שמות, מספרי זהות או מידע אישי.</small>
- <div class="actions"><button ${draft?.state ? "hidden disabled" : ""}>שמירת טיוטה</button>
+ ${locked ? "" : "<small>אין לכלול בתוכן מספרי זהות, סיסמאות או מידע רפואי.</small>"}
+ <div class="actions"><button ${locked ? "hidden disabled" : ""} class="${draft?.can_prepare && connected ? "secondary" : ""}">שמירת טיוטה</button>
+ ${connected && draft?.can_prepare ? '<button type="button" data-action="prepare-ticket">בדיקה לפני שליחה</button>' : ""}
  <button type="button" class="secondary" data-action="copy">העתקת נוסח</button>
  ${draft ? `<button type="button" class="plain danger" data-remove="${id}">מחיקה</button>` : ""}</div>
- ${external("פתיחת טופס הפניות של המכללה", help)}</form>${tracking(draft)}</div>
+ ${connected && draft && !draft.can_prepare && !locked ? "<small>אם לא נבחרה סיבה, יש לבחור אותה ולשמור. למסלולים מיוחדים ולקבצים יש להמשיך בטופס הרשמי.</small>" : ""}
+ ${locked ? "" : external("פתיחת טופס הפניות של המכללה", help)}</form>${tracking(draft)}</div>
  <section class="panel"><div class="between"><h2>הפניות שלי</h2><button class="plain" data-action="new">＋ חדשה</button></div>
- <div class="list">${state.drafts.map((d) => `<button data-draft="${d.id}"><span>${esc(d.subject)}</span> <small>${ticketStates[d.state] || "טיוטה"}</small></button>`).join("") || "אין עדיין טיוטות"}</div></section></div>`;
+ <div class="list">${state.drafts.map((d) => `<button data-draft="${d.id}"><span>${esc(d.subject)}</span> <small>${ticketLabel(d)}${d.history?.length ? " · " + d.history.length + " עדכונים" : ""}</small></button>`).join("") || "אין עדיין טיוטות"}</div></section></div>`;
   const { category, sub } = $("#draft").elements;
   const [key, choice] = (draft?.category || "academic").split(":");
   if (Object.hasOwn(state.topics, key)) category.value = key;
@@ -231,14 +279,17 @@ function draftPanel(id) {
   refreshChoices();
   if (choice) sub.value = choice;
   category.onchange = refreshChoices;
-  if (draft?.state) {
+  if (locked) {
     for (const el of document.querySelectorAll("#draft select, #draft input, #draft textarea")) el.disabled = true;
   }
-  if (draft && !draft.state) {
+  if (draft && !locked) {
     $("#draft").oninput = () => {
-      $("#tracking").hidden = true;
+      $("#tracking-panel").hidden = true;
+      const send = $('[data-action="prepare-ticket"]');
+      if (send) send.hidden = true;
     };
   }
+  if ($("#tracking")) $("#tracking").oninput = () => { $("#tracking").dataset.dirty = "yes"; };
 }
 function coverageNote(c) {
   if (!c?.gap) return "";
@@ -464,6 +515,21 @@ async function handleButton(b) {
     return;
   }
   switch (d.action) {
+    case "prepare-ticket": {
+      const id = $("#draft").dataset.id;
+      const current = $("#draft");
+      b.textContent = "בודק את הטופס…";
+      try {
+        const result = await api("drafts/" + id + "/prepare", {});
+        if (current === $("#draft") && !b.hidden) previewForm(id, result);
+      } catch (e) {
+        if (e.status === 401) throw e;
+        notify("לא ניתן להכין את הטופס כרגע. הטיוטה נשמרה ואפשר לפתוח את הטופס הרשמי.");
+      } finally {
+        b.textContent = "בדיקה לפני שליחה";
+      }
+      break;
+    }
     case "portal-retry":
       await api("calendar/portal/retry", {});
       notify("נשלחה בקשת כניסה לפורטל. אם יידרש קוד, יופיע כאן שדה אימות.");
@@ -567,6 +633,35 @@ document.addEventListener("submit", async (ev) => {
   button.disabled = true;
   try {
     switch (form.id) {
+      case "send-ticket": {
+        const id = form.dataset.id;
+        const extras = {};
+        for (const k of Object.keys(values)) if (k.startsWith("extra_")) {
+          extras[k.slice(6)] = values[k];
+          delete values[k];
+        }
+        if (values.consent !== "on" || !form.proof) break;
+        button.textContent = "ממתינים לתשובת המכללה…";
+        try {
+          await api("drafts/" + id + "/send", {...values, proof:form.proof, confirm:true, consent:true, extras});
+        } catch (e) {
+          if (e.status === 401) throw e;
+          if (e.status === 422 || e.status === 429) {
+            button.textContent = "אישור ושליחה למכללה";
+            notify(e.status === 422 ? "בדקו את השדות ואת כתובת המייל של החשבון המחובר." : "הטופס בשימוש כרגע. נסו שוב בעוד רגע.");
+            return;
+          }
+        }
+        form.reset();
+        if (form === $("#send-ticket")) dialog.close();
+        if (!state) break;
+        state = await api("home");
+        if (location.hash === "#drafts") draftPanel(id);
+        const item = state.drafts.find(row=>row.id===id);
+        notify(item?.delivery === "submitted" ? "התקבלה אסמכתה מהמכללה." :
+          item?.delivery ? "יש לבדוק את מצב השליחה לפני פעולה נוספת." : "לא התקבל אישור. בדקו את הטיוטה ואת הטופס הרשמי.");
+        break;
+      }
       case "portal-code":
         await api("calendar/portal/code", values);
         form.reset();
@@ -673,6 +768,10 @@ setInterval(async () => {
         state = updated;
         if ($(".weekbar") && !dialog.open) week();
         if (location.hash === "#services" && !dialog.open) services();
+        const selectedTicket = $("#draft")?.dataset.id;
+        if (selectedTicket && $("#tracking-panel") && !$("#tracking-panel").hidden &&
+            !$("#tracking")?.dataset.dirty && !dialog.open &&
+            updated.drafts.some(d=>d.id===selectedTicket && d.state)) draftPanel(selectedTicket);
       } else {
         state.cloud = next;
       }

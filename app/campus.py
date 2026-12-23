@@ -367,6 +367,10 @@ def scan(browser, session, full):
                 raise
             except Exception:
                 result.update(course_issues=1, course_failed=True)
+        if wanted := session.get("_tracking"):
+            from . import tickets
+
+            result["_inbox"] = tickets.inbox(page, wanted)
         return snapshot(page), rows, issues + exam_issues, today, through, result
     except SignInRequired:
         raise
