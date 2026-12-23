@@ -339,6 +339,18 @@ def record_reply(conn, uid, key, payload):
     elif row["reference"] != payload.reference:
         raise HTTPException(409)
     ref = payload.reference.upper()
+    if payload.link_reference:
+        if (
+            ref
+            or payload.channel != "email"
+            or not MATCH.fullmatch(payload.link_reference)
+            or not any(c.isdigit() for c in payload.link_reference)
+        ):
+            raise HTTPException(422)
+        ref = payload.link_reference.upper()
+        if conn.execute("SELECT 1 FROM ticket WHERE account=? AND upper(reference)=?", (uid, ref)).fetchone():
+            raise HTTPException(409)
+        conn.execute("UPDATE ticket SET reference=? WHERE account=? AND id=?", (ref, uid, key))
     if desk.refs(payload.body) - {ref}:
         raise HTTPException(422)
     persist(conn, uid, {ref: key}, [(ref, "manual-" + payload.channel, payload.state, payload.body)])

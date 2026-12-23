@@ -314,6 +314,8 @@ class BrowserPortal(unittest.TestCase):
                 elif path == "api/drafts/test/tracking":
                     draft.update(route.request.post_data_json)
                     route.fulfill(json={"ok": True})
+                elif path == "api/drafts/review/email-preview":
+                    route.fulfill(json=dict(reference="CASE-3456", body="Sample message", state=None))
                 elif path == "api/drafts/review/reply":
                     payload = route.request.post_data_json
                     if payload["reference"] != review["reference"] or payload["channel"] != "phone":
@@ -372,9 +374,20 @@ class BrowserPortal(unittest.TestCase):
             self.assertFalse(page.locator(".reply .ticket-content b").count())
             page.locator('[data-action="record-reply"]').click()
             reply = page.locator("#record-reply")
+            reply.locator("summary").click()
+            reply.locator("#email-file").set_input_files(
+                dict(name="sample.eml", mimeType="message/rfc822", buffer=b"sample")
+            )
+            reply.locator('[data-action="email-preview"]').click()
+            reply.locator("summary").wait_for(state="detached")
+            self.assertEqual(reply.locator("textarea").input_value(), "Sample message")
+            self.assertEqual(reply.locator("[name=channel]").input_value(), "email")
+            self.assertEqual(len(dispatches), 1)
+            page.locator(".close").click()
+            page.locator('[data-action="record-reply"]').click()
             reply.locator("[name=channel]").select_option("phone")
             reply.locator("textarea").fill("<i>Example call</i>")
-            reply.locator("button").click()
+            reply.locator("button:not([type=button])").click()
             page.get_by_text("תיעוד ידני · טלפון", exact=True).wait_for()
             self.assertEqual(page.locator(".reply .ticket-content").first.inner_text(), "<i>Example call</i>")
             self.assertFalse(page.locator(".reply .ticket-content i").count())

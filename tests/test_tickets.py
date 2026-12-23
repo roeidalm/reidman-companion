@@ -4,6 +4,7 @@ import base64
 import os
 import tempfile
 import unittest
+from email.message import EmailMessage
 from pathlib import Path
 from unittest.mock import patch
 
@@ -284,6 +285,35 @@ class Service(unittest.TestCase):
             sum(bool(desk.labels(k + ":" + s)) for k, (_, items) in TOPICS.items() for s in items), 46
         )
         self.assertEqual(desk.labels("academic:בירור על המערכת")[1], "בירור לגבי מערכת הלימוד")
+
+    def test_selected_email_is_a_preview_until_the_user_confirms(self):
+        msg = EmailMessage()
+        msg["From"] = "sample" + "@" + "reidman.co.il"
+        msg["Subject"] = "מספר הפנייה CASE-345"
+        msg.set_content("Example inbox response")
+        data = {"content": base64.b64encode(msg.as_bytes()).decode()}
+        path = self.path + "/email-preview"
+        self.assertEqual(self.user.post(path, json=data).status_code, 404)
+        self.click.return_value = ""
+        self.send()
+        self.assertEqual(self.other.post(path, json=data).status_code, 404)
+        preview = self.user.post(path, json=data).json()
+        self.assertEqual(preview["reference"], "CASE-345")
+        self.assertFalse(self.saved()["reference"])
+        self.assertFalse(self.saved()["history"])
+        reply = dict(
+            reference="",
+            channel="email",
+            body=preview["body"],
+            link_reference=preview["reference"],
+            state="answered",
+        )
+        self.assertEqual(self.user.post(self.path + "/reply", json=reply).status_code, 200)
+        self.assertTrue(self.saved()["auto_tracking"])
+        self.assertEqual(self.saved()["history"][0]["source"], "manual-email")
+        self.assertEqual(self.saved()["reference"], "CASE-345")
+        self.assertEqual(self.user.post(self.path + "/reply", json=reply).status_code, 409)
+        self.click.assert_called_once()
 
     def test_sync_consumes_inbox_once_and_keeps_replies_out_of_coverage(self):
         from datetime import date

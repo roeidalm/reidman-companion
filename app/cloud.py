@@ -17,7 +17,7 @@ from queue import Empty, Queue
 import jwt
 from cryptography.fernet import Fernet
 
-from . import academic, campus, ingest, mail, store, sync, tickets
+from . import academic, campus, ingest, store, sync, tickets
 from .scheduling import Scheduler, account_lock
 
 SCHEMA = (
@@ -76,8 +76,6 @@ def initialize():
             tickets.encrypt_existing(conn)
             if "origin" not in [r["name"] for r in conn.execute("PRAGMA table_info(consent)")]:
                 conn.execute("ALTER TABLE consent ADD COLUMN origin TEXT")
-            if "provider" not in [r["name"] for r in conn.execute("PRAGMA table_info(consent)")]:
-                conn.execute("ALTER TABLE consent ADD COLUMN provider TEXT NOT NULL DEFAULT 'google'")
             if "next_check" not in [r["name"] for r in conn.execute("PRAGMA table_info(integration)")]:
                 conn.execute("ALTER TABLE integration ADD COLUMN next_check INTEGER")
                 # Legacy scans stored completion only. Allow for scan time on the first cycle.
@@ -262,17 +260,15 @@ def redirect(origin):
     return origin + "/api/calendar/google/callback"
 
 
-def begin(conn, uid, origin=None, *, provider="google"):
-    if provider not in ("google", "gmail"):
-        raise ValueError()
+def begin(conn, uid, origin=None):
     origin = origin or os.environ["PUBLIC_ORIGIN"]
     redirect(origin)
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(bytes.fromhex(store.digest(verifier))).decode().rstrip("=")
     conn.execute("DELETE FROM consent WHERE account=? OR expires<=?", (uid, store.now()))
     conn.execute(
-        "INSERT INTO consent(state,account,verifier,expires,origin,provider) VALUES(?,?,?,?,?,?)",
-        (store.digest(state), uid, verifier, store.now() + 600, origin, provider),
+        "INSERT INTO consent(state,account,verifier,expires,origin) VALUES(?,?,?,?,?)",
+        (store.digest(state), uid, verifier, store.now() + 600, origin),
     )
     params = dict(
         client_id=client(conn, uid)["client_id"],
@@ -280,7 +276,7 @@ def begin(conn, uid, origin=None, *, provider="google"):
         response_type="code",
         access_type="offline",
         prompt="consent",
-        scope=SCOPE if provider == "google" else "openid email " + mail.SCOPE,
+        scope=SCOPE,
         include_granted_scopes="false",
         state=state,
         code_challenge=challenge,
@@ -304,7 +300,7 @@ def finish(conn, state, cookie, code):
     conn.execute("BEGIN IMMEDIATE")
     row = conn.execute(
         """DELETE FROM consent WHERE state=? AND expires>?
-    RETURNING account,verifier,origin,provider""",
+    RETURNING account,verifier,origin""",
         (store.digest(state), store.now()),
     ).fetchone()
     conn.commit()
@@ -329,23 +325,6 @@ def exchange(conn, uid, row, code):
     check_owner(conn, uid, tokens["access_token"])
     if not tokens.get("refresh_token"):
         raise Reconnect()
-    if row["provider"] == "gmail":
-        granted = set(tokens.get("scope", "").split())
-        if mail.SCOPE not in granted or granted - {
-            mail.SCOPE,
-            "email",
-            "openid",
-            "https://www.googleapis.com/auth/userinfo.email",
-        }:
-            raise Reconnect()
-        # Test API availability and the mailbox identity before persisting access.
-        mailbox = request(mail.API + "/profile?fields=emailAddress", token=tokens["access_token"])
-        if store.digest(mailbox["emailAddress"].lower()) != profile(conn, uid)[0]:
-            raise Reconnect()
-        save(conn, uid, "gmail", {"refresh": tokens["refresh_token"]})
-        conn.commit()
-        SCHEDULE.request(uid, {"gmail"}, changed=True)
-        return
     save(conn, uid, "google", tokens["refresh_token"])
     conn.commit()
     SCHEDULE.request(uid, {"google"}, changed=True)
@@ -731,17 +710,10 @@ def sync_account(uid, names):
         ).fetchone():
             return
         changed = "portal" in names and poll_portal(conn, uid)
-        for name, run in (("moodle", run_feed), ("google", run_google), ("gmail", mail.run)):
+        for name, run in (("moodle", run_feed), ("google", run_google)):
             if name not in names and not (name == "google" and changed):
                 continue
-            if (
-                name == "gmail"
-                and conn.execute(
-                    "SELECT 1 FROM integration WHERE account=? AND name='gmail' AND status='reauth'", (uid,)
-                ).fetchone()
-            ):
-                continue
-            due = store.now() + (PORTAL_INTERVAL if name == "gmail" else INTERVAL)
+            due = store.now() + INTERVAL
             try:
                 data = read(conn, uid, name)
                 if not data:
@@ -764,7 +736,7 @@ def sync_account(uid, names):
 
 def cycle(*, portal=True, providers=True):
     """Explicit operator pass. The service dispatches only due sources."""
-    names = ({"portal"} if portal else set()) | ({"moodle", "google", "gmail"} if providers else set())
+    names = ({"portal"} if portal else set()) | ({"moodle", "google"} if providers else set())
     with store.db() as conn:
         accounts = conn.execute("""SELECT account FROM sync_profile JOIN account ON account.id=sync_profile.account
             WHERE active=1 AND demo=0""").fetchall()

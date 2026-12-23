@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from . import cloud, ingest, scheduling, store, tickets
+from . import cloud, ingest, mail, scheduling, store, tickets
 from .calendar import snapshot
 from .topics import TOPICS, valid_topic
 
@@ -493,10 +493,31 @@ def owner(who=Depends(user), conn=Depends(connection)):
     return who["id"]
 
 
+class SelectedMessage(Payload):
+    content: str = Field(min_length=1, max_length=500000)
+
+
+@app.post("/api/drafts/{draft_id}/email-preview")
+def preview_email(draft_id: str, payload: SelectedMessage, uid=Depends(owner), conn=Depends(connection)):
+    row = conn.execute(
+        """SELECT t.reference FROM draft d LEFT JOIN ticket t USING(account,id)
+        LEFT JOIN dispatch a USING(account,id) WHERE d.account=? AND d.id=?
+        AND (t.id IS NOT NULL OR a.result IN ('acknowledged','unknown'))""",
+        (uid, draft_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    try:
+        return mail.preview(payload.content, row["reference"])
+    except Exception:
+        raise HTTPException(422) from None
+
+
 class ReceivedReply(Payload):
     reference: str = Field(max_length=64)
+    link_reference: str | None = Field(default=None, min_length=3, max_length=36)
     channel: Literal["app", "email", "phone", "sms"]
-    state: Literal["processing", "answered", "closed"]
+    state: Literal["submitted", "processing", "answered", "closed"]
     body: str = Field(min_length=1, max_length=5000)
 
 
@@ -551,15 +572,9 @@ def google_setup(payload: ClientSetup, uid=Depends(owner), conn=Depends(connecti
 
 
 @app.post("/api/calendar/google/start")
-def google_start(
-    request: Request,
-    response: Response,
-    uid=Depends(owner),
-    conn=Depends(connection),
-    provider: Literal["google", "gmail"] = "google",
-):
+def google_start(request: Request, response: Response, uid=Depends(owner), conn=Depends(connection)):
     try:
-        state, url = cloud.begin(conn, uid, request.headers.get("origin"), provider=provider)
+        state, url = cloud.begin(conn, uid, request.headers.get("origin"))
     except Exception:
         raise HTTPException(503) from None
     response.set_cookie("__Host-consent", state, secure=True, httponly=True, samesite="lax", max_age=600)
@@ -634,13 +649,11 @@ def portal_retry(uid=Depends(owner), conn=Depends(connection)):
 
 
 @app.delete("/api/calendar/link/{name}")
-def unlink(
-    name: Literal["google", "gmail", "moodle", "portal"], uid=Depends(owner), conn=Depends(connection)
-):
+def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn=Depends(connection)):
     with cloud.account_lock(uid):
         conn.execute("DELETE FROM integration WHERE account=? AND name=?", (uid, name))
-        if name in ("google", "gmail"):
-            conn.execute("DELETE FROM consent WHERE account=? AND provider=?", (uid, name))
+        if name == "google":
+            conn.execute("DELETE FROM consent WHERE account=?", (uid,))
         if name == "portal":
             conn.execute("DELETE FROM integration WHERE account=? AND name IN ('courses','inbox')", (uid,))
             conn.execute("DELETE FROM portal_request WHERE account=?", (uid,))
@@ -651,10 +664,8 @@ def unlink(
 
 
 @app.post("/api/calendar/check")
-def check(uid=Depends(owner), portal_only: bool = False, replies_only: bool = False):
-    names = (
-        {"portal", "gmail"} if replies_only else {"portal"} if portal_only else scheduling.SOURCES | {"gmail"}
-    )
+def check(uid=Depends(owner), portal_only: bool = False):
+    names = {"portal"} if portal_only else scheduling.SOURCES
     return {"ok": True, "queued": cloud.SCHEDULE.request(uid, names)}
 
 

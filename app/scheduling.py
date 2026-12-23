@@ -62,7 +62,7 @@ class Scheduler:
                     SELECT p.account, i.name, i.next_check, i.status, q.requested
                     FROM sync_profile p JOIN account a ON a.id=p.account
                     LEFT JOIN integration i ON i.account=p.account
-                        AND (i.name='worker' OR (i.name IN ('portal','google','moodle','gmail') AND i.data IS NOT NULL))
+                        AND (i.name='worker' OR (i.name IN ('portal','google','moodle') AND i.data IS NOT NULL))
                     LEFT JOIN portal_request q ON q.account=i.account AND i.name='portal'
                     WHERE a.active=1 AND a.demo=0
                     ORDER BY i.next_check, p.account""").fetchall()
@@ -81,7 +81,7 @@ class Scheduler:
                     continue
                 if uid in self.pending:
                     jobs[uid].update(self.pending[uid])
-                if name in ("portal", "gmail") and status == "reauth":
+                if name == "portal" and status == "reauth":
                     continue
                 if not deadline or deadline <= now or (requested and now - requested < 300):
                     jobs[uid].add(name or "worker")

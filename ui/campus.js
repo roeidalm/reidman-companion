@@ -190,16 +190,21 @@ function week() {
 const ticketStates = { submitted: "ממתינה למענה", processing: "בטיפול", answered: "התקבל מענה", closed: "נסגרה" };
 const replyChannels = { app: "אפליקציית רידמן", email: "דוא״ל", phone: "טלפון", sms: "מסרון" };
 function replySource(source) {
-  if (source === "gmail") return "דוא״ל מרידמן · Gmail";
   if (source === "messages") return "הודעה אישית";
   if (source === "portal") return "בקשות שהוגשו";
   return "תיעוד ידני · " + (replyChannels[source.slice(7)] || "ערוץ אחר");
 }
-function replyForm(draft) {
-  const statuses = Object.keys(ticketStates).slice(Math.max(1, Object.keys(ticketStates).indexOf(draft.state)));
+function replyForm(draft, email = null) {
+  const statuses = Object.keys(ticketStates).slice(Math.max(0, Object.keys(ticketStates).indexOf(draft.state)));
   show(`<form id="record-reply" class="stack" autocomplete="off" data-id="${draft.id}" data-ref="${esc(draft.reference || "")}">
     <h2>תיעוד תשובה שהתקבלה</h2>
     <b>${esc(draft.subject)} ${draft.reference ? `· <bdi>${esc(draft.reference)}</bdi>` : ""}</b>
+    ${email ? `<small>יש לבדוק את תוכן ההודעה ואת זהות השולח לפני השמירה. ${email.truncated ? "מוצגים 5,000 התווים הראשונים." : ""}</small>
+      ${draft.reference ? "" : `<label class="consent"><input type="checkbox" name="link_reference" value="${esc(email.reference)}" required><span>שיוך אסמכתה <bdi>${esc(email.reference)}</bdi> לפנייה הזאת</span></label>`}` :
+      `<details><summary>ייבוא תשובה מקובץ דוא״ל</summary>
+      <p>רק הקובץ שנבחר יועבר לשרת הפרטי לתצוגה מקדימה. הקובץ עצמו לא יישמר. יש לבחור הודעה מרידמן עם מספר פנייה מפורש.</p>
+      <label>קובץ EML עד 375 ק״ב<input type="file" id="email-file" accept=".eml,message/rfc822"></label>
+      <button type="button" class="secondary" data-action="email-preview">טעינה לתצוגה מקדימה</button></details>`}
     <label>איפה התקבלה התשובה?<select name="channel" required><option value="">בחירה</option>
       ${Object.entries(replyChannels).map(([key, label])=>`<option value="${key}">${label}</option>`).join("")}</select></label>
     <label>מצב הפנייה<select name="state">${statuses.map(key =>
@@ -207,6 +212,14 @@ function replyForm(draft) {
     <label>תוכן התשובה או סיכום השיחה<textarea name="body" rows="5" maxlength="5000" required></textarea></label>
     <small>התיעוד יישמר בחשבון שלך בלבד. אין להדביק קודי אימות, מספרי זהות או מידע רפואי.</small>
     <button>שמירת התשובה</button></form>`);
+  if (email) {
+    const fields = $("#record-reply").elements;
+    fields.channel.value = "email";
+    fields.body.value = email.body;
+    fields.state.value = statuses.includes(email.state) ? email.state : "";
+    if (!fields.state.value) fields.state.add(new Option("בחירת מצב", "", true, true), 0);
+    fields.state.required = true;
+  }
 }
 const deliveryLabels = { submitted: "התקבלה אסמכתה", unknown: "נדרש בירור", acknowledged: "ממתינה לאסמכתה" };
 function ticketLabel(d) {
@@ -216,21 +229,17 @@ function tracking(draft) {
   if (!draft) return "";
   const inbox = state.cloud?.inbox;
   const history = draft.history || [];
-  const gmail = state.cloud?.gmail;
-  const synced = draft.auto_tracking && (state.cloud?.portal || gmail);
+  const synced = draft.auto_tracking && state.cloud?.portal;
   const records = history.map((entry) =>
     `<article class="reply"><div class="between"><b>${esc(replySource(entry.source))}</b>
     ${entry.state ? `<span class="tag">${ticketStates[entry.state]}</span>` : ""}</div>
     <small>נקלט ב־${israelTime(entry.seen)}</small>
     ${entry.body ? `<p class="ticket-content">${esc(entry.body)}</p>` : ""}</article>`).join("");
-  const auto = synced ? `<p>השרת מחפש את מספר הפנייה ${[state.cloud?.portal && "בפורטל", gmail && "ב־Gmail"].filter(Boolean).join(" ו")}. אפשר לתעד תשובה שהתקבלה בערוץ אחר.</p>
-    ${!gmail ? '<a href="#connect">חיבור Gmail לתשובות מהמכללה</a>' : ""}
-    ${gmail?.checked ? `<small>בדיקת דוא״ל אחרונה ב־${israelTime(gmail.checked)}</small>` : ""}
-    ${gmail && !["ok","waiting"].includes(gmail.status) ? '<p class="course-note">בדיקת הדוא״ל לא הושלמה. <a href="#connect">בדיקת החיבור</a></p>' : ""}
+  const auto = synced ? `<p>השרת בודק בקשות והודעות אישיות בפורטל לפי מספר הפנייה. אפשר לתעד תשובה שהתקבלה בערוץ אחר.</p>
     ${inbox?.status && inbox.status !== "ok" ? '<p class="course-note">בדיקת ההתכתבות לא הושלמה. ייתכנו תשובות נוספות בפורטל.</p>' : ""}
     ${inbox?.checked ? `<small>בדיקת פניות אחרונה ב־${israelTime(inbox.checked)}</small>` : ""}
-    <button class="secondary" data-action="reply-check">בדיקת תשובות עכשיו</button>` :
-    draft.state && draft.state !== "closed" && state.cloud ? "<small>מעקב ידני בלבד. למעקב אוטומטי נדרשת אסמכתה ייחודית של 3 עד 36 תווים הכוללת ספרה, באותיות לועזיות, ספרות ומקפים.</small>" : "";
+    <button class="secondary" data-action="portal-check">בדיקת תשובות עכשיו</button>` :
+    draft.state && draft.state !== "closed" && state.cloud?.portal ? "<small>מעקב ידני בלבד. לסריקת הפורטל נדרשת אסמכתה ייחודית של 3 עד 36 תווים הכוללת ספרה, באותיות לועזיות, ספרות ומקפים.</small>" : "";
   const manual = draft.delivery === "submitted" ? "" : `<form id="tracking" data-id="${draft.id}" class="stack">
     <h3>${draft.reference ? "עדכון ידני" : "יש לך אסמכתה מהמכללה?"}</h3>
     <label>מספר פנייה<input required maxlength="64" name="reference" autocomplete="off" ${draft.reference && history.length ? "readonly" : ""} value="${esc(draft.reference || "")}"></label>
@@ -430,7 +439,6 @@ function connectionStatus(c) {
   return `${c.challenge ? `<form id="portal-code" class="stack"><label>קוד חד־פעמי שנשלח מהמכללה<input type="password" dir="ltr" inputmode="numeric" autocomplete="one-time-code" name="code" pattern="[0-9]{6}" maxlength="6" required></label><small>השרת ממתין עד ${until} לפי שעון ישראל. הקוד אינו נשמר.</small><button>אימות בפורטל</button></form>` :
     c.retry_login ? '<button data-action="portal-retry">ניסיון כניסה מחדש לפורטל</button>' : ""}
   ${line("שרת", "worker")}${line("Google Calendar", "google")}${line("מנוי יומן Moodle", "moodle")}
-  ${line("תשובות לפניות ב־Gmail", "gmail")}
   ${line("פורטל הסטודנטים", "portal")}${line("פעילויות בקורסי Moodle דרך הפורטל", "courses")}
   ${c.portal?.last_success ? `<small>עדכון מוצלח אחרון מהפורטל ב־${israelTime(c.portal.last_success)}</small>` : ""}
   ${c.portal?.next_check ? `<small>בדיקת הפורטל הבאה מתוכננת ל־${israelTime(c.portal.next_check)}</small>` : ""}
@@ -452,10 +460,6 @@ function connections() {
   <button>שמירה מוצפנת של הגדרות הלקוח</button></form></details>` : ""}
   <div class="actions">${c.client ? '<button data-action="google">חיבור חשבון Google</button>' : '<small>נדרשת הגדרת לקוח Google בשרת</small>'}
   <button class="secondary" data-action="check">בדיקה עכשיו</button></div>
-  ${c.client ? `<details id="gmail-setup"><summary>תשובות לפניות דרך Gmail (רשות)</summary>
-    <p>Google מבקשת הרשאת קריאה לכל תיבת הדואר. השרת מחפש כל 20 דקות הודעות מרידמן ב־90 הימים האחרונים, רק כשיש פניות פעילות עם אסמכתה. הוא קורא תוכן רק כשיש התאמה למספר בכותרת ושולח מאומת. התשובה נשמרת מוצפנת.</p>
-    <p>החיבור נפרד מהיומן. הוא לא מאפשר לשלוח, למחוק או לסמן הודעות כנקראו. אפשר לנתק אותו כאן בכל עת.</p>
-    <button class="secondary" data-action="gmail">${c.gmail ? "חידוש הרשאת Gmail" : "חיבור Gmail לקריאה"}</button></details>` : ""}
   <details><summary>חיבור מנוי יומן מ־Moodle</summary><form id="feed" class="stack">
   <p>במנוי לאירועים מסוגים שונים בחרו זיהוי לפי הכותרת. הקישור האישי יישמר מוצפן וישמש לעדכונים אוטומטיים. קורסים ללא אירוע בלוח לא יופיעו כאן.</p>
   <label>קישור לייצוא לוח השנה<input type="password" dir="ltr" autocomplete="off" name="url" maxlength="2048" required></label>
@@ -564,6 +568,21 @@ async function handleButton(b) {
     return;
   }
   switch (d.action) {
+    case "email-preview": {
+      const form = $("#record-reply"), file = $("#email-file").files[0];
+      if (!file?.name.toLowerCase().endsWith(".eml") || file.size > 375000) return notify("יש לבחור קובץ EML עד 375 ק״ב.");
+      if (form.elements.body.value && !confirm("להחליף את הטקסט שהוקלד בתשובה מהקובץ?")) return;
+      try {
+        const content = await fileContent(file);
+        const email = await api("drafts/" + form.dataset.id + "/email-preview", {content});
+        if (form === $("#record-reply") && $("#email-file").files[0] === file)
+          replyForm(state.drafts.find(row=>row.id===form.dataset.id), email);
+      } catch (e) {
+        if (e.status !== 422) throw e;
+        notify("לא זוהה מייל מתאים מרידמן עם אסמכתה יחידה. אפשר לתעד את התשובה ידנית.");
+      }
+      break;
+    }
     case "record-reply": {
       const item = state.drafts.find(row=>row.id === $("#draft").dataset.id);
       if (item) replyForm(item);
@@ -596,20 +615,15 @@ async function handleButton(b) {
     case "google":
       location.assign((await api("calendar/google/start", {})).url);
       break;
-    case "gmail":
-      location.assign((await api("calendar/google/start?provider=gmail", {})).url);
-      break;
     case "unlink":
-      if (confirm(d.name === "gmail" ? "להפסיק את סריקת Gmail ולמחוק את ההרשאה מהשרת? תשובות שכבר נקלטו יישארו בפניות." : "להפסיק את החיבור ולמחוק את ההרשאה השמורה בשרת? האירועים יישארו ביומן.")) {
+      if (confirm("להפסיק את החיבור ולמחוק את ההרשאה השמורה בשרת? האירועים יישארו ביומן.")) {
         await api("calendar/link/" + d.name, null, "DELETE");
         await refresh();
       }
       break;
     case "portal-check":
-    case "reply-check":
     case "check": {
-      const filter = d.action === "portal-check" ? "?portal_only=true" : d.action === "reply-check" ? "?replies_only=true" : "";
-      const result = await api("calendar/check" + filter, {});
+      const result = await api("calendar/check" + (d.action === "portal-check" ? "?portal_only=true" : ""), {});
       lastStatusCheck = 0;
       notify(result.queued ? "הבקשה נשלחה. זמני הבדיקות יתעדכנו בסיום." : "הבדיקה כבר מתבצעת.");
       break;
@@ -684,11 +698,19 @@ document.addEventListener("change", async (ev) => {
     field.value = "";
   }
 });
+function fileContent(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = reject;
+    reader.onload = () => resolve(reader.result.split(",")[1]);
+    reader.readAsDataURL(file);
+  });
+}
 document.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const form = ev.target,
     values = Object.fromEntries(new FormData(form));
-  const button = form.querySelector("button");
+  const button = ev.submitter || form.querySelector("button:not([type=button])");
   button.disabled = true;
   try {
     switch (form.id) {
@@ -718,12 +740,7 @@ document.addEventListener("submit", async (ev) => {
         const file = values.document;
         if (file?.name) {
           if (values.approveFile !== "on") return;
-          const content = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onerror = reject;
-            reader.onload = () => resolve(reader.result.split(",")[1]);
-            reader.readAsDataURL(file);
-          });
+          const content = await fileContent(file);
           if (form !== $("#send-ticket") || !form.elements.consent.checked ||
               !form.elements.approveFile.checked || form.elements.document.files[0] !== file) return;
           values.attachment = {extension:file.name.split(".").pop().toLowerCase(), content, confirmed:true};
@@ -885,7 +902,7 @@ window.addEventListener("hashchange", () => {
     canAccess = health.access;
     if (location.search === "?consent=failed") {
       history.replaceState(null, "", "/#connect");
-      notify("חיבור Google נכשל. יש לבחור בחשבון המתאים ולבדוק את ההרשאה המבוקשת ואת זמינות השירות.");
+      notify("חיבור Google נכשל. יש לבחור בחשבון המתאים ולאשר גישה ליומן.");
     }
     await refresh();
   } catch (err) {

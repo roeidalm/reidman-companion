@@ -358,6 +358,12 @@ class Worker(unittest.TestCase):
         with store.db() as conn:
             state, url = cloud.begin(conn, self.uid)
             self.assertIn("access_type=offline", url)
+            self.assertEqual(
+                cloud.SCOPE.split(),
+                ["openid", "email", "https://www.googleapis.com/auth/calendar.events.owned"],
+            )
+            self.assertIn("include_granted_scopes=false", url)
+            self.assertNotIn("gmail", url)
             self.assertNotIn("fictional", url)
             with self.assertRaises(ValueError):
                 cloud.finish(conn, state, "wrong", "sample")
