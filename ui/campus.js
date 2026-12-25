@@ -549,6 +549,19 @@ function alerts() {
 async function currentSubscription() {
   return (await navigator.serviceWorker?.getRegistration("/"))?.pushManager?.getSubscription();
 }
+const receiptStore = "companion-delivery-v1";
+async function lastDelivery(id) {
+  try {
+    const stored = await caches.match("/last-push", {cacheName:receiptStore});
+    if (!stored) return "";
+    const record = await stored.json();
+    if (record.id !== id || !Number.isSafeInteger(record.at)) return "";
+    const windowState = record.closed === true ? " · האתר היה סגור" : "";
+    const status = record.listed ? "נמצאה ברשימת ההתראות של הדפדפן" : "הדפדפן אישר את הצגת ההתראה";
+    const when = new Date(record.at).toLocaleString("he-IL", {timeZone:zone});
+    return `<small id="last-delivery">${status} · ${when}${windowState}</small>`;
+  } catch { return ""; }
+}
 async function devicePanel(panel) {
   const {devices} = await api("alerts/devices");
   const supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
@@ -556,7 +569,12 @@ async function devicePanel(panel) {
   const id = subscription && Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
     new TextEncoder().encode(subscription.endpoint))), v => v.toString(16).padStart(2,"0")).join("");
   const active = devices.some(d=>d.id===id);
+  if (active) {
+    const worker = await navigator.serviceWorker.getRegistration("/");
+    if (worker?.update) worker.update().catch(()=>{});
+  }
   panel.innerHTML = `<strong>מכשירים רשומים · ${devices.length} מתוך 5</strong>
+    ${active ? await lastDelivery(id) : ""}
     ${devices.some(d=>d.delayed) ? "<small>יש עיכוב במסירה לאחד המכשירים. השרת ינסה שוב.</small>" : ""}
     ${!supported ? "<small>הדפדפן הזה אינו תומך בהתראות. באייפון יש להוסיף את האתר למסך הבית ולפתוח אותו משם.</small>" :
       active ? '<button data-action="push-off" class="secondary">כיבוי במכשיר הזה</button>' :
@@ -669,6 +687,7 @@ async function handleButton(b) {
       if (sub) {
         await api("alerts/remove",{endpoint:sub.endpoint});
         await sub.unsubscribe();
+        await window.caches?.delete(receiptStore);
       }
       return alerts();
     }
@@ -676,6 +695,7 @@ async function handleButton(b) {
       if (confirm("לכבות התראות במכשיר הזה ובכל שאר המכשירים בחשבון?")) {
         await api("alerts/devices",null,"DELETE");
         await (await currentSubscription())?.unsubscribe();
+        await window.caches?.delete(receiptStore);
         alerts();
       }
       return;

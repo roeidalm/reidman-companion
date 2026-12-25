@@ -508,6 +508,10 @@ def agent_view(
             ]
         else:
             data = cloud.read(conn, uid, "portal") or {}
+            result["missing_courses"] = [
+                {"position": link["position"], "name": link.get("row_name", "")}
+                for link in data.get("missing_links", [])
+            ]
             result["coverage"] = {
                 k: v
                 for k, v in data.get("coverage", {}).items()

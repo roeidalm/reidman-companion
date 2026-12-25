@@ -54,6 +54,9 @@ class Updates(unittest.TestCase):
             self.assertEqual(
                 self.a.get("/api/home").json()["missing_links"], [dict(position=2, name=expected)]
             )
+            token = self.a.post("/api/grants", json=dict(category="courses")).json()["token"]
+            view = self.a.get("/api/agent/courses", headers={"authorization": "Bearer " + token}).json()
+            self.assertEqual(view["missing_courses"], [dict(position=2, name=expected)])
 
     def test_status_transitions_and_read_boundary(self):
         with store.db() as db:

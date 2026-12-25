@@ -28,6 +28,7 @@ jobs:
             git --redact --no-banner .
       - run: node --check ui/campus.js
       - run: node --check ui/sw.js
+      - run: node --test tests/push-worker.mjs
       - run: docker build --target test --progress plain .
       - name: Smoke test the runtime
         run: |
