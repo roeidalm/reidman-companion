@@ -47,6 +47,14 @@ class Updates(unittest.TestCase):
         self.assertTrue(c.post("/api/login", json={"code": invite}).is_success)
         return c, uid
 
+    def test_legacy_group_label_is_suppressed_until_a_row_is_verified(self):
+        for item, expected in [({"name": "Group"}, ""), ({"row_name": "Same row"}, "Same row")]:
+            with store.db() as db:
+                cloud.save(db, self.uid, "portal", dict(missing_links=[dict(position=2, **item)]))
+            self.assertEqual(
+                self.a.get("/api/home").json()["missing_links"], [dict(position=2, name=expected)]
+            )
+
     def test_status_transitions_and_read_boundary(self):
         with store.db() as db:
             for status in ("ok", "otp", "otp", "waiting", "otp", "ok", "ok"):

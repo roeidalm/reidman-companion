@@ -171,7 +171,10 @@ def status(conn, uid, *, directory=None, missing=None):
         if directory is not None:
             directory.extend(data.get("directory", []))
         if missing is not None:
-            missing.extend(data.get("missing_links", []))
+            missing.extend(
+                dict(position=item["position"], name=item.get("row_name", ""))
+                for item in data.get("missing_links", [])
+            )
         rows["coverage"] = data.get("coverage", {})
         portal = rows["portal"]
         portal["last_success"] = rows["coverage"].get("last_success")
@@ -571,7 +574,11 @@ def run_portal(conn, uid, data):
     started = store.now()
     print("Portal scan started.", flush=True)
     coverage = data.get("coverage", {})
-    incomplete = coverage.get("gap", 0) > 0 and ("directory" not in data or "missing_courses" not in coverage)
+    incomplete = coverage.get("gap", 0) > 0 and (
+        "directory" not in data
+        or "missing_courses" not in coverage
+        or any("row_name" not in item for item in data.get("missing_links", []))
+    )
     full = retry or incomplete or started - data.get("last_full", 0) >= 6 * 3600
     wanted = tickets.targets(conn, uid)
     with sync_playwright() as engine:

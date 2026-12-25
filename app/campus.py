@@ -329,6 +329,18 @@ def read_course(tab, courses, expected=None):
     return "read"
 
 
+def course_row_name(button):
+    # The outer r-collapse contains every course. Only the row owning this
+    # button can supply its title. Fall back to the button position on drift.
+    labels = button.evaluate("""b=>Array.from(
+        b.closest('.item-header')?.querySelectorAll('.fields .primaries .field.first .value-content') || []
+    ).filter(x=>x.getClientRects().length).map(x=>x.innerText)""")
+    if len(labels) != 1:
+        return ""
+    name = " ".join(labels[0].split())[:160]
+    return name if not re.search(r"@|://|\d{7}", name) else ""
+
+
 def linked_courses(page, links, count, courses, missing_links):
     """Resolve a discrepancy through the portal's own Moodle navigation buttons."""
     from playwright.sync_api import Error
@@ -356,13 +368,7 @@ def linked_courses(page, links, count, courses, missing_links):
             outcome = read_course(tab, courses)
             results[outcome] += 1
             if outcome == "missing":
-                name = button.evaluate(
-                    """b=>b.closest('r-collapse')?.querySelector('.value-content')?.innerText || ''"""
-                )
-                name = " ".join(name.split())[:160]
-                missing_links.append(
-                    dict(position=i + 1, name=name if name and not re.search(r"@|://|\d{7}", name) else "")
-                )
+                missing_links.append(dict(position=i + 1, row_name=course_row_name(button)))
             if outcome in ("unknown", "login"):
                 break
         except Error:

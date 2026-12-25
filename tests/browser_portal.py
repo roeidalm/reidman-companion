@@ -119,6 +119,28 @@ class BrowserPortal(unittest.TestCase):
             self.assertEqual(courses["17"][2]["activities"][0]["title"], "One")
             browser.close()
 
+    def test_missing_link_title_is_scoped_to_its_own_row(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            page = browser.new_page()
+            page.set_content(
+                "<r-collapse>"
+                + "".join(
+                    '<collapse-item><div class="item-header"><div class="fields">'
+                    '<div class="primaries"><div class="field first">'
+                    f'<span class="value-content">Subject {i}</span></div></div>'
+                    '<div class="secondaries"><span class="value-content">Ignore</span>'
+                    "<button>Open</button></div></div></div></collapse-item>"
+                    for i in range(1, 11)
+                )
+                + "</r-collapse>"
+            )
+            button = page.locator("button").nth(7)
+            self.assertEqual(campus.course_row_name(button), "Subject 8")
+            page.locator(".primaries").nth(7).evaluate("el=>el.remove()")
+            self.assertEqual(campus.course_row_name(button), "")
+            browser.close()
+
     def test_missing_course_and_safe_deadline_previews(self):
         with sync_playwright() as engine:
             browser = campus.browser(engine)

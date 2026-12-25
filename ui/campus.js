@@ -347,9 +347,9 @@ function draftPanel(id) {
 function coverageNote(c) {
   if (!c?.gap) return "";
   if (c.missing_courses && c.missing_courses === c.gap) {
-    return (state.missing_links || []).map(link => `<p class="course-note">Moodle לא מצא את הקורס
-      <strong>${esc(link.name || "בקישור " + link.position)}</strong> מתוך
-      ${external("השיעורים שלי בפורטל",portal.replace("/login","/courses"))}.
+    return (state.missing_links || []).map(link => `<p class="course-note">בקישור ${Number(link.position)} מתוך
+      ${external("השיעורים שלי בפורטל",portal.replace("/login","/courses"))}
+      התקבלה הודעת ״קורס לא נמצא״ ב־Moodle${link.name ? ` עבור <strong>${esc(link.name)}</strong>` : ""}.
       הקישור ייבדק שוב בסריקה המלאה הבאה.</p>`).join("");
   }
   const reason = c.enrolment_links ? `קישורים שהובילו למסך הרשמה ב־Moodle · ${c.enrolment_links}` :
