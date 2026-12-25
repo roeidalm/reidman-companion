@@ -50,6 +50,19 @@ CREATE TABLE IF NOT EXISTS event_change(
  old_start TEXT, old_end TEXT, moved INTEGER NOT NULL, renamed INTEGER NOT NULL,
  FOREIGN KEY(account,id) REFERENCES event ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS change_history ON event_change(account,seq);
+CREATE TABLE IF NOT EXISTS alert(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL REFERENCES account ON DELETE CASCADE,
+ source TEXT NOT NULL, action TEXT NOT NULL, seen INTEGER NOT NULL,
+ change_seq INTEGER REFERENCES event_change(seq) ON DELETE CASCADE, unread INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS alert_history ON alert(account,seq);
+CREATE TABLE IF NOT EXISTS alert_state(
+ account TEXT NOT NULL REFERENCES account ON DELETE CASCADE, source TEXT NOT NULL, status TEXT NOT NULL,
+ PRIMARY KEY(account,source));
+CREATE TABLE IF NOT EXISTS push_identity(
+ account TEXT PRIMARY KEY REFERENCES account ON DELETE CASCADE, secret BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS push_device(
+ digest TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES account ON DELETE CASCADE,
+ endpoint BLOB NOT NULL, cursor INTEGER NOT NULL, retry INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -150,7 +163,7 @@ def record_change(conn, uid, old, row):
         if row["status"] == "cancelled"
         else ("restore" if old["status"] == "cancelled" else "update")
     )
-    conn.execute(
+    change = conn.execute(
         """INSERT INTO event_change(account,id,seen,action,start,end,old_start,old_end,moved,renamed)
         VALUES(?,?,?,?,?,?,?,?,?,?)""",
         (
@@ -166,11 +179,53 @@ def record_change(conn, uid, old, row):
             bool(old and old["title"] != row["title"]),
         ),
     )
+    alert(conn, uid, "calendar", action, change.lastrowid)
     conn.execute(
         """DELETE FROM event_change WHERE account=? AND seq <=
         (SELECT seq FROM event_change WHERE account=? ORDER BY seq DESC LIMIT 1 OFFSET 100)""",
         (uid, uid),
     )
+
+
+def alert(conn, uid, source, action, change_seq=None):
+    conn.execute(
+        "INSERT INTO alert(account,source,action,seen,change_seq) VALUES(?,?,?,?,?)",
+        (uid, source, action, now(), change_seq),
+    )
+    conn.execute(
+        """DELETE FROM alert WHERE account=? AND seq <= (
+        SELECT seq FROM alert WHERE account=? ORDER BY seq DESC LIMIT 1 OFFSET 100)""",
+        (uid, uid),
+    )
+
+
+def connection_alert(conn, uid, source, status):
+    if source not in ("portal", "google", "moodle", "courses", "inbox") or status == "waiting":
+        return
+    row = conn.execute(
+        "SELECT status FROM alert_state WHERE account=? AND source=?", (uid, source)
+    ).fetchone()
+    if row and row[0] == status:
+        return
+    conn.execute("INSERT OR REPLACE INTO alert_state VALUES(?,?,?)", (uid, source, status))
+    if status in ("otp", "reauth", "error", "review"):
+        alert(conn, uid, source, status)
+    elif status == "ok" and row and row[0] in ("otp", "reauth", "error", "review"):
+        alert(conn, uid, source, "restored")
+
+
+def alerts(conn, uid):
+    return [
+        dict(r)
+        for r in conn.execute(
+            """SELECT a.seq,a.source,a.action,a.seen,a.unread,
+        e.kind,e.title,c.start,c.end,c.old_start,c.old_end,c.moved,c.renamed FROM alert a
+        LEFT JOIN event_change c ON c.seq=a.change_seq AND c.account=a.account
+        LEFT JOIN event e ON e.id=c.id AND e.account=a.account
+        WHERE a.account=? ORDER BY a.seq DESC LIMIT 100""",
+            (uid,),
+        )
+    ]
 
 
 def changes(conn, uid):

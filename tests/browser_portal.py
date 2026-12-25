@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from playwright.sync_api import sync_playwright
 
-from app import campus, desk, tickets
+from app import campus, desk, store, tickets
 from app.topics import TOPICS
 
 
@@ -115,7 +115,51 @@ class BrowserPortal(unittest.TestCase):
             page.goto("https://example.invalid/course/view.php?id=18")
             self.assertEqual(campus.read_course(page, courses), "unknown")
             self.assertEqual(list(courses), ["17"])
-            self.assertEqual(courses["17"][2], dict(id="17", name="Example course", deadlines=0, undated=1))
+            self.assertEqual(courses["17"][2]["undated"], 1)
+            self.assertEqual(courses["17"][2]["activities"][0]["title"], "One")
+            browser.close()
+
+    def test_missing_course_and_safe_deadline_previews(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            p = campus.fresh(browser, {})
+            seen = []
+
+            def respond(route):
+                url = route.request.url
+                if "login.php" in url:
+                    body = "<main>Course not found (example)</main>"
+                elif "course/view" in url:
+                    body = (
+                        '<main id="region-main">'
+                        + "".join(
+                            f'<li id="module-{i}" class="activity modtype_{kind}"><div class="activityname"><a href="/mod/{kind}/view.php?id={i}">Sample {i}</a></div></li>'
+                            for i, kind in enumerate(["quiz", "scorm", "quiz"], 1)
+                        )
+                        + "</main>"
+                    )
+                else:
+                    seen.append(url)
+                    dates = (
+                        '<div class="activity-dates">סיום: 2 במאי 2032, 15:00</div>'
+                        if url.endswith("=3")
+                        else ""
+                    )
+                    body = f'<main id="region-main">{dates}<form action="startattempt.php"><button>Start</button></form></main>'
+                route.fulfill(content_type="text/html; charset=utf-8", body=body)
+
+            p.route("**/*", respond)
+            courses = {}
+            p.goto(campus.MOODLE + "/local/ws_rashim/login.php")
+            self.assertEqual(campus.read_course(p, courses), "missing")
+            p.goto(campus.MOODLE + "/course/view.php?id=12")
+            self.assertEqual(campus.read_course(p, courses), "read")
+            stats = campus.review_undated(p, courses)
+            self.assertEqual([u.split("=")[-1] for u in seen], ["1", "3"])
+            self.assertEqual(stats["recovered_dates"], 1)
+            self.assertEqual(stats["scorm_undated"], 1)
+            self.assertEqual(courses["12"][2]["undated"], 2)
+            self.assertNotIn("_preview", str(courses))
             browser.close()
 
     def test_course_gap_reads_each_destination_once(self):
@@ -268,7 +312,24 @@ class BrowserPortal(unittest.TestCase):
             home = dict(
                 demo=False,
                 events=[event],
-                courses=[dict(id="17", name="Example <mark>course</mark>", deadlines=0, undated=1)],
+                courses=[
+                    dict(
+                        id="17",
+                        name="Example <mark>course</mark>",
+                        deadlines=0,
+                        undated=1,
+                        activities=[
+                            dict(
+                                title="Question <mark>test</mark>",
+                                kind="quiz",
+                                module="module-1",
+                                checked=True,
+                            )
+                        ],
+                    )
+                ],
+                missing_links=[dict(position=2, name="Unresolved")],
+                alerts=[dict(change, seq=7, source="calendar", title="Example", kind="lesson", unread=True)],
                 cloud=cloud,
                 changes=[change],
                 drafts=[draft, review],
@@ -276,6 +337,26 @@ class BrowserPortal(unittest.TestCase):
                 grants=[],
                 calendar_links={},
             )
+            cloud["coverage"] = dict(gap=1, missing_courses=1, undated=1)
+            devices = []
+            page.add_init_script("""
+                window.mockPushCount=0;
+                Object.defineProperty(window,"Notification",{value:{
+                    permission:"default",requestPermission:async()=>{window.mockPushCount++;return "granted"}
+                }});
+                Object.defineProperty(window,"PushManager",{value:{}});
+                let subscription;
+                const registration={pushManager:{
+                    getSubscription:async()=>subscription,
+                    subscribe:async options=>subscription={
+                        options, endpoint:"https://companion.invalid/sample",
+                        unsubscribe:async()=>{subscription=null}
+                    }
+                }};
+                Object.defineProperty(navigator,"serviceWorker",{value:{
+                    getRegistration:async()=>registration,register:async()=>registration,ready:Promise.resolve(registration)
+                }});
+            """)
 
             def respond(route):
                 path = route.request.url.removeprefix("https://example.invalid/")
@@ -283,6 +364,21 @@ class BrowserPortal(unittest.TestCase):
                     route.fulfill(path=Path("ui") / (path or "index.html"))
                 elif path == "api/home":
                     route.fulfill(json=home)
+                elif path == "api/alerts/read":
+                    self.assertEqual(route.request.post_data_json, dict(through=7))
+                    home["alerts"][0]["unread"] = False
+                    route.fulfill(json={"ok": True})
+                elif path == "api/alerts/devices":
+                    route.fulfill(json={"devices": devices})
+                elif path == "api/alerts/key":
+                    route.fulfill(json={"key": "A" * 87})
+                elif path == "api/alerts/device":
+                    endpoint = route.request.post_data_json["endpoint"]
+                    devices.append(dict(id=store.digest(endpoint), delayed=False))
+                    route.fulfill(json={"ok": True})
+                elif path == "api/alerts/remove":
+                    devices.clear()
+                    route.fulfill(json={"ok": True})
                 elif path == "api/calendar/status":
                     route.fulfill(json=cloud)
                 elif path == "api/drafts/review/prepare":
@@ -326,7 +422,7 @@ class BrowserPortal(unittest.TestCase):
                     route.fulfill(json={"ok": True})
                 elif path == "api/grants":
                     home["grants"] = [dict(id="example", expires=300, **route.request.post_data_json)]
-                    route.fulfill(json=dict(token="display-once"))
+                    route.fulfill(json=dict(token="display-once", endpoint="/api/agent/courses"))
                 else:
                     route.fulfill(json=dict(ok=True, queued=True))
 
@@ -334,9 +430,25 @@ class BrowserPortal(unittest.TestCase):
             page.goto("https://example.invalid/")
             page.locator(".changes .update").wait_for()
             page.locator('[data-action="portal-check"]').click()
+            self.assertEqual(page.locator("#unread").inner_text(), "1")
+            page.locator('nav a[href="#alerts"]').click()
+            page.locator(".changes .fresh").wait_for()
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth"))
+            page.locator('[data-action="read"]').click()
+            page.locator("#unread").wait_for(state="hidden")
+            page.locator('[data-action="push-on"]').wait_for()
+            self.assertEqual(page.evaluate("window.mockPushCount"), 0)
+            page.locator('[data-action="push-on"]').click()
+            page.locator('[data-action="push-off"]').click()
+            page.locator('[data-action="push-on"]').wait_for()
+            self.assertEqual(page.evaluate("window.mockPushCount"), 1)
+            self.assertFalse(devices)
             page.locator('nav a[href="#services"]').click()
+            page.get_by_text("Unresolved", exact=True).wait_for()
+            page.locator(".directory summary").click()
+            page.get_by_text("Question <mark>test</mark>", exact=False).wait_for()
             self.assertEqual(
-                page.locator(".directory .list a").get_attribute("href"),
+                page.locator(".directory .list > a").get_attribute("href"),
                 campus.MOODLE + "/course/view.php?id=17",
             )
             self.assertEqual(page.locator(".directory mark").count(), 0)
@@ -399,9 +511,10 @@ class BrowserPortal(unittest.TestCase):
             page.locator('nav a[href="#connect"]').click()
             page.get_by_text("בדיקת הפורטל הבאה", exact=False).wait_for()
             page.locator("#grant input").fill("Sample")
-            page.locator("#grant select[name=category]").select_option("exam")
+            page.locator("#grant select[name=category]").select_option("courses")
             page.locator("#grant button").click()
             self.assertEqual(page.locator("dialog input").input_value(), "display-once")
+            self.assertIn("/api/agent/courses", page.locator("dialog code").inner_text())
             page.locator(".close").click()
             page.locator("[data-revoke]").wait_for()
             self.assertEqual(errors, [])

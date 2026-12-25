@@ -173,6 +173,8 @@ def activities(m):
     return m.locator("li.activity:visible").evaluate_all(r"""xs=>xs.filter(e=>
         /modtype_(quiz|assign|lesson|workshop|scorm)\b/.test(e.className)||!!e.querySelector('.activity-dates'))
         .map(e=>({module:e.id,title:e.querySelector('.activityname .instancename,.activityname')?.innerText.trim()||'',
+                  type:e.className.match(/modtype_([a-z]+)\b/)?.[1]||'other',
+                  href:e.querySelector('.activityname a[href]')?.href||'',
                   dates:e.querySelector('.activity-dates')?.innerText.trim()||''}))""")
 
 
@@ -236,7 +238,70 @@ def course_summary(tab, cid):
         name = "קורס Moodle"
     cards = [dict(card, course=cid) for card in activities(tab)]
     rows, issues, undated = academic.activities(cards)
-    return rows, issues, dict(id=cid, name=name, deadlines=len(rows), undated=undated)
+    entry = dict(id=cid, name=name, deadlines=len(rows), undated=undated)
+    for card in cards:
+        if card["dates"].strip() or not re.fullmatch(r"module-\d+", card["module"]):
+            continue
+        kind = card["type"]
+        title = " ".join(card["title"].split())[:160]
+        activity = dict(
+            kind=kind,
+            title=title if title and "://" not in title and "@" not in title else "פעילות",
+            module=card["module"],
+            checked=False,
+        )
+        # Only open a displayed quiz information link. Launching a SCORM unit
+        # or entering an attempt would change the student's activity.
+        if kind == "quiz" and re.fullmatch(
+            re.escape(MOODLE) + r"/mod/quiz/view\.php\?id=[1-9]\d{0,9}", card["href"]
+        ):
+            activity["_preview"] = card["href"]
+        entry.setdefault("activities", []).append(activity)
+    return rows, issues, entry
+
+
+def review_undated(course, courses):
+    """Inspect published date blocks. A time limit or open date is not a deadline."""
+    checked = failed = recovered = 0
+    for cid, (rows, _, entry) in courses.items():
+        for item in list(entry.get("activities", [])):
+            url = item.pop("_preview", None)
+            if not url:
+                continue
+            if checked + failed >= 30:
+                failed += 1
+                continue
+            try:
+                rsp = course.goto(url, wait_until="domcontentloaded", timeout=12000)
+                main = course.locator("#region-main:visible")
+                if not rsp or not rsp.ok or course.url != url or main.count() != 1:
+                    raise ValueError()
+                labels = "\n".join(main.locator(".activity-dates:visible").all_inner_texts())
+                if labels:
+                    dates, issues, _ = academic.activities(
+                        [dict(course=cid, module=item["module"], title=item["title"], dates=labels)]
+                    )
+                    if issues:
+                        raise ValueError()
+                    if dates:
+                        rows.extend(dates)
+                        entry["deadlines"] += len(dates)
+                        entry["undated"] -= 1
+                        entry["activities"].remove(item)
+                        recovered += len(dates)
+                item["checked"] = True
+                checked += 1
+                course.wait_for_timeout(350)
+            except Exception:
+                failed += 1
+    return dict(
+        quiz_checked=checked,
+        preview_failed=failed,
+        recovered_dates=recovered,
+        scorm_undated=sum(
+            a["kind"] == "scorm" for _, _, entry in courses.values() for a in entry.get("activities", [])
+        ),
+    )
 
 
 def read_course(tab, courses, expected=None):
@@ -245,6 +310,11 @@ def read_course(tab, courses, expected=None):
         return "unknown"
     if dest.path == "/enrol/index.php":
         return "enrolment"
+    if (
+        dest.path == "/local/ws_rashim/login.php"
+        and tab.get_by_text(re.compile(r"\bcourse\s+not\s+found\b", re.I)).first.is_visible()
+    ):
+        return "missing"
     if dest.path.startswith("/login/"):
         return "login"
     ids = course_ids([tab.url])
@@ -259,7 +329,7 @@ def read_course(tab, courses, expected=None):
     return "read"
 
 
-def linked_courses(page, links, count, courses):
+def linked_courses(page, links, count, courses, missing_links):
     """Resolve a discrepancy through the portal's own Moodle navigation buttons."""
     from playwright.sync_api import Error
     from playwright.sync_api import TimeoutError as BrowserTimeout
@@ -285,6 +355,14 @@ def linked_courses(page, links, count, courses):
                 pass
             outcome = read_course(tab, courses)
             results[outcome] += 1
+            if outcome == "missing":
+                name = button.evaluate(
+                    """b=>b.closest('r-collapse')?.querySelector('.value-content')?.innerText || ''"""
+                )
+                name = " ".join(name.split())[:160]
+                missing_links.append(
+                    dict(position=i + 1, name=name if name and not re.search(r"@|://|\d{7}", name) else "")
+                )
             if outcome in ("unknown", "login"):
                 break
         except Error:
@@ -309,10 +387,11 @@ def moodle(page):
     home.close()
     courses = {}
     outcomes = Counter()
+    missing_links = []
     # Read the courses directly from the portal when the dashboard is missing
     # links. Skip a second fetch of every course already read through a popup.
     if len(ids) < linked <= 15:
-        outcomes = linked_courses(page, links, linked, courses)
+        outcomes = linked_courses(page, links, linked, courses, missing_links)
     direct = len(courses)
     course = page.context.new_page()
     for cid in ids:
@@ -322,6 +401,7 @@ def moodle(page):
         if rsp and rsp.ok:
             read_course(course, courses, expected=cid)
         course.wait_for_timeout(400)
+    details = review_undated(course, courses)
     missing_dashboard = len(set(ids) - courses.keys())
     unresolved = (
         max(0, linked - direct - outcomes["duplicate"]) if outcomes else max(0, linked - len(courses))
@@ -332,9 +412,12 @@ def moodle(page):
     directory = [entry for _, _, entry in courses.values()]
     return (
         rows,
-        missing + gap,
+        missing + gap + details["preview_failed"],
         dict(
             metrics,
+            **details,
+            missing_links=missing_links,
+            missing_courses=len(missing_links),
             courses=len(courses),
             gap=gap,
             directory=directory,

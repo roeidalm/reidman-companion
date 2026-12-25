@@ -128,6 +128,23 @@ nav a {
   border-radius: 10px;
   white-space: nowrap;
 }
+#unread {
+  background: #993e24;
+  color: white;
+  padding: 1px 5px;
+  border-radius: 1em;
+  font-size: 0.75rem;
+}
+.changes .fresh {
+  border-inline-start: 3px solid #248062;
+  padding-inline-start: 12px;
+}
+.undated-list {
+  padding-inline-start: 1.4rem;
+  overflow-wrap: anywhere;
+}
+.undated-list li { margin-block: 12px; }
+nav { flex-wrap: wrap; }
 nav a[aria-current] {
   background: var(--pale);
   color: var(--jade);
@@ -607,7 +624,7 @@ summary {
     font-size: 16px;
   }
   nav a {
-    padding: 8px 5px;
+    padding: 8px 3px;
     font-size: 0.82rem;
   }
   .panel {

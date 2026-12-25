@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from . import cloud, ingest, mail, scheduling, store, tickets
+from . import cloud, ingest, mail, push, scheduling, store, tickets
 from .calendar import snapshot
 from .topics import TOPICS, valid_topic
 
@@ -188,16 +188,20 @@ def home(who=Depends(user), conn=Depends(connection)):
         (uid, store.now()),
     )
     directory = []
+    missing = []
+    state = cloud.status(conn, uid, directory=directory, missing=missing)
     return {
         "demo": bool(who["demo"]),
         "topics": TOPICS,
-        "cloud": cloud.status(conn, uid, directory=directory),
+        "cloud": state,
+        "missing_links": missing,
         "courses": directory,
         "events": store.events(conn, uid),
         "calendar_links": managed,
         "drafts": drafts,
         "grants": [dict(row) for row in grants],
         "changes": store.changes(conn, uid),
+        "alerts": store.alerts(conn, uid),
     }
 
 
@@ -352,7 +356,7 @@ def discard(draft_id: str, who=Depends(user), conn=Depends(connection)):
 
 class AgentGrant(Payload):
     label: str = Field(default="", max_length=40)
-    category: Literal["all", "lesson", "exam", "deadline"] = "all"
+    category: Literal["all", "lesson", "exam", "deadline", "changes", "courses", "tickets", "health"] = "all"
     minutes: Literal[15, 60, 1440] = 60
 
 
@@ -363,7 +367,8 @@ def allow(payload: AgentGrant, who=Depends(user), conn=Depends(connection)):
     conn.execute(
         "INSERT INTO agent_policy VALUES(?,?,?)", (store.digest(token), payload.label, payload.category)
     )
-    return {"token": token, "expires_in": ttl}
+    resource = payload.category if payload.category not in SCHEDULE_SCOPES else "schedule"
+    return {"token": token, "expires_in": ttl, "endpoint": "/api/agent/" + resource}
 
 
 @app.delete("/api/grants/{grant_id}")
@@ -377,9 +382,19 @@ def revoke(grant_id: str, who=Depends(user), conn=Depends(connection)):
     return {"ok": True}
 
 
+SCHEDULE_SCOPES = ("all", "lesson", "exam", "deadline")
+
+
+def agent(request: Request, conn=Depends(connection)):
+    scheme, _, raw = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not raw:
+        raise HTTPException(401)
+    return lookup(conn, raw, "schedule:read")
+
+
 @app.get("/api/agent/schedule")
 def schedule(
-    request: Request,
+    who=Depends(agent),
     conn=Depends(connection),
     *,
     kind: Literal["lesson", "exam", "deadline"] | None = None,
@@ -388,10 +403,8 @@ def schedule(
     upcoming: bool = False,
     limit: int | None = Query(default=None, ge=1, le=100),
 ):
-    scheme, _, raw = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not raw:
-        raise HTTPException(401)
-    who = lookup(conn, raw, "schedule:read")
+    if who["scope"] not in SCHEDULE_SCOPES:
+        raise HTTPException(403)
     if start and through and through < start:
         raise HTTPException(422)
     category = who["scope"]
@@ -447,6 +460,77 @@ def schedule(
     }
 
 
+@app.get("/api/agent/{resource}")
+def agent_view(
+    resource: Literal["changes", "courses", "tickets", "health"],
+    who=Depends(agent),
+    conn=Depends(connection),
+    limit: int = Query(default=100, ge=1, le=100),
+):
+    if resource != who["scope"]:
+        raise HTTPException(403)
+    uid = who["id"]
+    result = dict(scope=resource, live=False, timezone="Asia/Jerusalem")
+    rows = []
+    if resource == "changes":
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+            SELECT e.kind,e.title,c.action,c.seen,c.start,c.end,c.old_start,c.old_end,c.moved,c.renamed
+            FROM event_change c JOIN event e USING(account,id)
+            WHERE c.account=? ORDER BY c.seq DESC LIMIT 100""",
+                (uid,),
+            )
+        ]
+    elif resource == "tickets":
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+            SELECT t.id,t.state,t.updated,count(u.seq) AS updates
+            FROM ticket t LEFT JOIN ticket_update u USING(account,id)
+            WHERE t.account=? GROUP BY t.id ORDER BY t.updated DESC,t.id""",
+                (uid,),
+            )
+        ]
+    elif cloud.profile(conn, uid):
+        if resource == "health":
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                SELECT name,status,checked,issues,next_check FROM integration
+                WHERE account=? AND name IN ('portal','google','courses','moodle','inbox','worker')
+                ORDER BY name""",
+                    (uid,),
+                )
+            ]
+        else:
+            data = cloud.read(conn, uid, "portal") or {}
+            result["coverage"] = {
+                k: v
+                for k, v in data.get("coverage", {}).items()
+                if k
+                in (
+                    "gap",
+                    "undated",
+                    "full_checked",
+                    "course_failed",
+                    "quiz_checked",
+                    "preview_failed",
+                    "missing_courses",
+                )
+            }
+            for entry in data.get("directory", []):
+                course = {k: entry[k] for k in ("name", "deadlines", "undated")}
+                course["activities"] = [
+                    {k: a.get(k) for k in ("kind", "title", "checked")} for a in entry.get("activities", [])
+                ]
+                rows.append(course)
+    return {**result, "count": len(rows), resource: rows[:limit]}
+
+
 class Import(Payload):
     source: Literal["portal", "moodle", "app"]
     kind: Literal["lesson", "exam", "deadline"]
@@ -491,6 +575,76 @@ def owner(who=Depends(user), conn=Depends(connection)):
     if not cloud.profile(conn, who["id"]) or not secure():
         raise HTTPException(403)
     return who["id"]
+
+
+class ReadAlerts(Payload):
+    through: int = Field(ge=1, le=9223372036854775807)
+
+
+@app.post("/api/alerts/read")
+def mark_alerts(payload: ReadAlerts, who=Depends(user), conn=Depends(connection)):
+    conn.execute("UPDATE alert SET unread=0 WHERE account=? AND seq<=?", (who["id"], payload.through))
+    return {"ok": True}
+
+
+class Device(Payload):
+    endpoint: str = Field(min_length=30, max_length=2048)
+
+
+@app.post("/api/alerts/key")
+def push_key(uid=Depends(owner), conn=Depends(connection)):
+    return {"key": push.identity(conn, uid, create=True)[1]}
+
+
+@app.post("/api/alerts/device")
+def enable_device(payload: Device, uid=Depends(owner), conn=Depends(connection)):
+    try:
+        push.subscribe(conn, uid, payload.endpoint)
+    except ValueError:
+        raise HTTPException(422) from None
+    return {"ok": True}
+
+
+@app.post("/api/alerts/remove")
+def remove_device(payload: Device, uid=Depends(owner), conn=Depends(connection)):
+    conn.execute(
+        "DELETE FROM push_device WHERE digest=? AND account=?", (store.digest(payload.endpoint), uid)
+    )
+    return {"ok": True}
+
+
+@app.get("/api/alerts/devices")
+def devices(uid=Depends(owner), conn=Depends(connection)):
+    return {
+        "devices": [
+            dict(id=r[0], delayed=r[1] > 0)
+            for r in conn.execute("SELECT digest,failures FROM push_device WHERE account=?", (uid,))
+        ]
+    }
+
+
+@app.delete("/api/alerts/devices")
+def remove_devices(uid=Depends(owner), conn=Depends(connection)):
+    conn.execute("DELETE FROM push_device WHERE account=?", (uid,))
+    return {"ok": True}
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    return JSONResponse(
+        dict(
+            name="עלה · לוח הלימודים שלי",
+            short_name="עלה",
+            start_url="/",
+            scope="/",
+            display="standalone",
+            dir="rtl",
+            lang="he",
+            theme_color="#123f3c",
+            background_color="#f6f9f8",
+        ),
+        media_type="application/manifest+json",
+    )
 
 
 class SelectedMessage(Payload):

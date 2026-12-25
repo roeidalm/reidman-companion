@@ -140,6 +140,7 @@ def read(conn, uid, name):
 
 
 def report(conn, uid, name, status, issues=0, *, due=None):
+    store.connection_alert(conn, uid, name, status)
     conn.execute(
         """INSERT INTO integration(account,name,status,checked,issues,next_check) VALUES(?,?,?,?,?,?)
     ON CONFLICT(account,name) DO UPDATE SET status=excluded.status,checked=excluded.checked,
@@ -148,7 +149,7 @@ def report(conn, uid, name, status, issues=0, *, due=None):
     )
 
 
-def status(conn, uid, *, directory=None):
+def status(conn, uid, *, directory=None, missing=None):
     if not profile(conn, uid):
         return None
     rows = {
@@ -157,6 +158,9 @@ def status(conn, uid, *, directory=None):
             "SELECT name,status,checked,issues,next_check FROM integration WHERE account=?", (uid,)
         )
     }
+    rows["latest_alert"] = conn.execute(
+        "SELECT coalesce(max(seq),0) FROM alert WHERE account=? AND unread=1", (uid,)
+    ).fetchone()[0]
     rows["client"] = (
         "oauth" in rows or (Path(os.getenv("CONFIG_DIR", "/run/reidman")) / "google.json").is_file()
     )
@@ -166,6 +170,8 @@ def status(conn, uid, *, directory=None):
         data = read(conn, uid, "portal") or {}
         if directory is not None:
             directory.extend(data.get("directory", []))
+        if missing is not None:
+            missing.extend(data.get("missing_links", []))
         rows["coverage"] = data.get("coverage", {})
         portal = rows["portal"]
         portal["last_success"] = rows["coverage"].get("last_success")
@@ -565,7 +571,7 @@ def run_portal(conn, uid, data):
     started = store.now()
     print("Portal scan started.", flush=True)
     coverage = data.get("coverage", {})
-    incomplete = coverage.get("gap", 0) > 0 and "directory" not in data
+    incomplete = coverage.get("gap", 0) > 0 and ("directory" not in data or "missing_courses" not in coverage)
     full = retry or incomplete or started - data.get("last_full", 0) >= 6 * 3600
     wanted = tickets.targets(conn, uid)
     with sync_playwright() as engine:
@@ -619,6 +625,7 @@ def run_portal(conn, uid, data):
         if not stats.get("course_failed"):
             coverage.pop("course_failed", None)
             data["directory"] = stats.pop("directory", [])
+            data["missing_links"] = stats.pop("missing_links", [])
             data["last_full"] = store.now()
             coverage.update(
                 full_checked=store.now(), full_lessons=stats["lessons"], full_weeks=stats["weeks"]
@@ -745,4 +752,7 @@ def cycle(*, portal=True, providers=True):
 
 
 def serve(stop):
+    from . import push
+
+    threading.Thread(target=push.serve, args=(stop,), daemon=True).start()
     SCHEDULE.serve(stop, sync_account)

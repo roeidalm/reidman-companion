@@ -13,7 +13,7 @@ allowed = re.compile(
     r"(?:\.gitignore|\.dockerignore|\.devcontainer/devcontainer\.json|\.github/workflows/checks\.yml|"
     r"README\.md|SECURITY\.md|Makefile|Dockerfile|compose\.yaml|ruff\.toml|"
     r"requirements(?:-test)?\.(?:txt|lock)|(?:app|tests|scripts)/[\w-]+\.py|"
-    r"docs/[a-z-]+\.md|ui/(?:index\.html|campus\.js|campus\.css))"
+    r"docs/[a-z-]+\.md|ui/(?:index\.html|campus\.js|sw\.js|campus\.css))"
 )
 rules = {
     "identity number": r"(?<![\w])\d{9}(?![\w])",

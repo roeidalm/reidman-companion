@@ -33,6 +33,7 @@ def main():
                 return
             conn.execute("DELETE FROM grant_key WHERE account=?", (uid,))
             if args.operation == "disable":
+                conn.execute("DELETE FROM push_device WHERE account=?", (uid,))
                 conn.execute("UPDATE account SET active=0 WHERE id=?", (uid,))
                 return
             if args.operation == "erase":

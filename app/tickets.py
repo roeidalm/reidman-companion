@@ -375,6 +375,8 @@ def persist(conn, uid, wanted, records):
             (uid, key, digest, source, store.now(), seal(uid, key, "update", data)),
         )
         if cursor.rowcount:
+            if source in ("portal", "messages"):
+                store.alert(conn, uid, "inbox", "reply")
             new_state = state if order.get(state, -1) > order.get(row["state"], -1) else row["state"]
             conn.execute(
                 "UPDATE ticket SET state=?,updated=? WHERE account=? AND id=?",

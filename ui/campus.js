@@ -346,6 +346,12 @@ function draftPanel(id) {
 }
 function coverageNote(c) {
   if (!c?.gap) return "";
+  if (c.missing_courses && c.missing_courses === c.gap) {
+    return (state.missing_links || []).map(link => `<p class="course-note">Moodle לא מצא את הקורס
+      <strong>${esc(link.name || "בקישור " + link.position)}</strong> מתוך
+      ${external("השיעורים שלי בפורטל",portal.replace("/login","/courses"))}.
+      הקישור ייבדק שוב בסריקה המלאה הבאה.</p>`).join("");
+  }
   const reason = c.enrolment_links ? `קישורים שהובילו למסך הרשמה ב־Moodle · ${c.enrolment_links}` :
     c.login_links ? `קישורים שדרשו כניסה נוספת ל־Moodle · ${c.login_links}` :
     c.other_links ? `קישורים שהובילו לדף אחר ב־Moodle · ${c.other_links}` :
@@ -359,16 +365,25 @@ function courseDirectory() {
   const c = state.cloud?.coverage;
   const cards = courses.map((course) => {
     if (!/^[1-9][0-9]{0,9}$/.test(course.id)) return "";
-    return `<a href="${moodle}course/view.php?id=${course.id}" target="_blank" rel="noopener noreferrer">
+    const url = moodle + "course/view.php?id=" + course.id;
+    const items = (course.activities || []).filter(a => /^module-\d+$/.test(a.module)).map(a => {
+      const kind = {quiz:"בוחן",scorm:"יחידת לימוד",assign:"מטלה",workshop:"סדנה",lesson:"שיעור"}[a.kind] || "פעילות";
+      return `<li><a href="${url}#${a.module}" target="_blank" rel="noopener noreferrer">${esc(a.title)} ↗</a>
+        <small>${kind} · ${a.checked ? "נבדק גם דף הבוחן" : "אין מועד בכרטיס הקורס"}</small></li>`;
+    }).join("");
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer">
       <span><strong>${esc(course.name)}</strong>
       <small>${course.deadlines ? "מועדי הגשה או סגירה שנמצאו · " + course.deadlines : "לא נמצא מועד הגשה בכרטיסים"}
       ${course.undated ? " · פעילויות ללא מועד גלוי " + course.undated : ""}</small></span>
-      <span aria-hidden="true">↗</span></a>`;
+      <span aria-hidden="true">↗</span></a>
+      ${items ? `<details><summary>פעילויות ללא מועד (${course.activities.length})</summary><ul class="undated-list">${items}</ul></details>` : ""}`;
   }).join("");
   return `<section class="panel directory"><div class="between"><h2>הקורסים שלי ב־Moodle</h2>
     <span class="tag">${courses.length} קורסים</span></div>
     ${c?.full_checked ? `<small>עודכן ב־${israelTime(c.full_checked)}</small>` : ""}
     ${c?.course_failed ? "<p>הבדיקה האחרונה נכשלה. מוצגת הרשימה הקודמת.</p>" : coverageNote(c)}
+    ${c?.undated ? "<p>פעילויות ללא מועד סגירה מפורש ייבדקו שוב לפני הוספה ליומן.</p>" : ""}
+    ${c?.preview_failed ? '<small>חלק מדפי הבחנים לא היו זמינים בבדיקה האחרונה.</small>' : ""}
     <div class="list">${cards}</div></section>`;
 }
 function services() {
@@ -443,7 +458,8 @@ function connectionStatus(c) {
   ${c.portal?.last_success ? `<small>עדכון מוצלח אחרון מהפורטל ב־${israelTime(c.portal.last_success)}</small>` : ""}
   ${c.portal?.next_check ? `<small>בדיקת הפורטל הבאה מתוכננת ל־${israelTime(c.portal.next_check)}</small>` : ""}
   ${coverage.full_checked ? `<p>בבדיקה המלאה ב־${new Date(coverage.full_checked*1000).toLocaleString("he-IL",{timeZone:zone})} נמצאו ${coverage.full_lessons} שיעורים ב־${coverage.full_weeks} שבועות. נבדקו ${coverage.courses} קורסי Moodle ונמצאו ${coverage.deadlines} מועדי סגירה או הגשה.</p>` : ""}
-  ${coverage.undated ? `<small>${coverage.undated} פעילויות ללא מועד גלוי בכרטיס הקורס לא נוספו ליומן.</small>` : ""}
+  ${coverage.undated ? `<small>${coverage.undated} פעילויות ללא מועד לא נוספו ליומן. <a href="#services">לפירוט לפי קורס</a></small>` : ""}
+  ${coverage.quiz_checked ? `<small>דפי בחנים שנבדקו · ${coverage.quiz_checked} · מועדים נוספים שנמצאו בהם · ${coverage.recovered_dates || 0}</small>` : ""}
   ${coverageNote(coverage)}`;
 }
 function connections() {
@@ -465,10 +481,12 @@ function connections() {
   <label>קישור לייצוא לוח השנה<input type="password" dir="ltr" autocomplete="off" name="url" maxlength="2048" required></label>
   ${kindsList(true)}<button>שמירה והפעלת סנכרון</button></form></details></section>`;
 }
-const scopes = { all: "כל הלוח", lesson: "שיעורים בלבד", exam: "מבחנים בלבד", deadline: "הגשות בלבד" };
+const scopes = { all: "כל הלוח", lesson: "שיעורים בלבד", exam: "מבחנים בלבד", deadline: "הגשות בלבד",
+  changes:"שינויים וביטולים בלוח", courses:"קורסים ופעילויות ללא מועד",
+  tickets:"מצב פניות ומספר עדכונים", health:"תקינות החיבורים וזמני הסנכרון" };
 function agentSettings() {
   return `<section class="panel stack"><h2>סוכנים אישיים</h2>
-    <p>הסוכן יוכל לקרוא שם, סוג, שעות ומצב של אירועים בתחום שבחרת ומידע על עדכניות הסנכרון. מיקום, פניות ופרטי הכניסה נשארים חסויים.</p>
+    <p>כל הרשאה מאפשרת קריאה של תחום אחד מהמידע שנשמר בסנכרון האחרון. הרשאות לוח כוללות שמות ומועדים. הרשאת קורסים כוללת שמות קורסים ופעילויות. המיקום, תוכן הפניות ופרטי הכניסה נשארים חסויים.</p>
     <form id="grant" class="stack"><label>שם הסוכן<input name="label" maxlength="40" required autocomplete="off"></label>
     <label>מה הסוכן יוכל לקרוא<select name="category">${Object.entries(scopes).map(([key, label]) =>
         `<option value="${key}">${label}</option>`).join("")}</select></label>
@@ -493,7 +511,80 @@ function connect() {
  }
  </section>${agentSettings()}</div>`;
 }
+function updateBadge() {
+  const count = (state?.alerts || []).filter(a => a.unread).length;
+  $("#unread").hidden = !count;
+  $("#unread").textContent = count;
+}
+function alertRow(a) {
+  const names = {portal:"פורטל", moodle:"Moodle", google:"יומן Google", courses:"קורסי Moodle", inbox:"פניות"};
+  const action = {create:"נוסף ללוח", update:"עודכן בלוח", cancel:"בוטל", restore:"הוחזר ללוח",
+    otp:"נדרש קוד חד־פעמי", reauth:"נדרשת התחברות מחדש", review:"יש פרטים שדורשים בדיקה",
+    error:"הסנכרון נכשל", restored:"הסנכרון חזר לפעול", reply:"נקלט עדכון חדש לפנייה"};
+  const target = {calendar:["week","ללוח"], courses:["services","לבדיקת הקורסים"], inbox:["drafts","לפניות"]};
+  const [href, label] = target[a.source] || ["connect","לחיבורים"];
+  const interval = (start, end) => `<bdi>${esc(start.slice(0,10))} · ${esc(time(start))}–${esc(time(end))}</bdi>`;
+  return `<li class="${a.unread ? "fresh" : ""}">
+    <small>${a.unread ? '<span class="tag">חדש</span> ' : ""}${israelTime(a.seen)}</small>
+    <strong>${names[a.source] || kinds[a.kind]} · ${action[a.action]}</strong>
+    ${a.start ? `<div>${esc(a.title)} · ${interval(a.start,a.end)}</div>
+      ${a.old_start && (a.old_start !== a.start || a.old_end !== a.end) ? `<small>קודם לכן ${interval(a.old_start,a.old_end)}</small>` : ""}
+      ${a.moved ? "<small>המיקום השתנה</small>" : ""}${a.renamed ? "<small>השם השתנה</small>" : ""}` : ""}
+    <a href="#${href}">${label} ←</a></li>`;
+}
+function alerts() {
+  const items = state.alerts || [];
+  main.innerHTML = `<h1>התראות</h1><div class="layout"><section class="panel">
+    <div class="between"><h2>עדכונים אחרונים</h2>
+    ${items.some(a=>a.unread) ? `<button class="plain" data-action="read" data-through="${items[0].seq}">סימון הכול כנקרא</button>` : ""}</div>
+    ${items.length ? `<ol class="changes">${items.map(alertRow).join("")}</ol>` :
+    "<p>אין התראות כרגע. כאן יופיעו שינויים בלוח, עדכונים לפניות ותקלות בחיבורים.</p>"}</section>
+    ${state.cloud ? `<section class="panel stack"><h2>התראות במכשיר</h2>
+    <p>אפשר לקבל התראה גם כשהאתר סגור. במסך הנעילה תופיע הודעה כללית. פרטי העדכון זמינים רק אחרי כניסה לחשבון.</p>
+    <div id="devices" class="stack" aria-live="polite">בודק את המכשיר…</div></section>` : ""}</div>`;
+  if (state.cloud) devicePanel($("#devices")).catch(() => {
+    if ($("#devices")) $("#devices").textContent = "בדיקת המכשיר נכשלה. נסו לרענן את הדף.";
+  });
+}
+async function currentSubscription() {
+  return (await navigator.serviceWorker?.getRegistration("/"))?.pushManager?.getSubscription();
+}
+async function devicePanel(panel) {
+  const {devices} = await api("alerts/devices");
+  const supported = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  const subscription = supported && await currentSubscription();
+  const id = subscription && Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(subscription.endpoint))), v => v.toString(16).padStart(2,"0")).join("");
+  const active = devices.some(d=>d.id===id);
+  panel.innerHTML = `<strong>מכשירים רשומים · ${devices.length} מתוך 5</strong>
+    ${devices.some(d=>d.delayed) ? "<small>יש עיכוב במסירה לאחד המכשירים. השרת ינסה שוב.</small>" : ""}
+    ${!supported ? "<small>הדפדפן הזה אינו תומך בהתראות. באייפון יש להוסיף את האתר למסך הבית ולפתוח אותו משם.</small>" :
+      active ? '<button data-action="push-off" class="secondary">כיבוי במכשיר הזה</button>' :
+      Notification.permission === "denied" ? "<small>יש לאפשר התראות בהגדרות האתר בדפדפן.</small>" :
+      devices.length < 5 ? '<button data-action="push-on">הפעלת התראות במכשיר הזה</button>' : ""}
+    ${devices.length ? '<button class="plain" data-action="push-clear">כיבוי בכל המכשירים</button>' : ""}`;
+}
+async function enablePush() {
+  if (await Notification.requestPermission() !== "granted") return notify("ההתראות במכשיר לא הופעלו.");
+  const {key} = await api("alerts/key", {});
+  const applicationServerKey = Uint8Array.from(atob(key.replaceAll("-", "+").replaceAll("_", "/")), c=>c.charCodeAt(0));
+  await navigator.serviceWorker.register("/sw.js");
+  const manager = (await navigator.serviceWorker.ready).pushManager;
+  const old = await manager.getSubscription();
+  if (old && String(new Uint8Array(old.options.applicationServerKey)) !== String(applicationServerKey))
+    await old.unsubscribe();
+  const sub = await manager.getSubscription() || await manager.subscribe({userVisibleOnly:true, applicationServerKey});
+  try {
+    await api("alerts/device", {endpoint:sub.endpoint});
+  } catch (error) {
+    await sub.unsubscribe();
+    throw error;
+  }
+  alerts();
+  notify("המכשיר נרשם לקבלת עדכונים חדשים");
+}
 function render() {
+  updateBadge();
   showPortalAlert(state?.cloud);
   $("nav").hidden = $("#exit").hidden = !state;
   $("#mode").textContent = !state ? "מיזם סטודנטיאלי עצמאי" : state.demo ? "מצב הדגמה" : "חשבון ניסוי";
@@ -502,7 +593,7 @@ function render() {
     return;
   }
   const page = location.hash.slice(1);
-  const views = { drafts: draftPanel, services, connect, week };
+  const views = { drafts: draftPanel, services, connect, week, alerts };
   const active = Object.hasOwn(views, page) ? page : "week";
   document.querySelectorAll("nav a").forEach((a) => {
     if (a.hash === "#" + active) a.setAttribute("aria-current", "page");
@@ -568,6 +659,26 @@ async function handleButton(b) {
     return;
   }
   switch (d.action) {
+    case "read":
+      await api("alerts/read", {through:Number(d.through)});
+      return refresh();
+    case "push-on":
+      return enablePush();
+    case "push-off": {
+      const sub = await currentSubscription();
+      if (sub) {
+        await api("alerts/remove",{endpoint:sub.endpoint});
+        await sub.unsubscribe();
+      }
+      return alerts();
+    }
+    case "push-clear":
+      if (confirm("לכבות התראות במכשיר הזה ובכל שאר המכשירים בחשבון?")) {
+        await api("alerts/devices",null,"DELETE");
+        await (await currentSubscription())?.unsubscribe();
+        alerts();
+      }
+      return;
     case "email-preview": {
       const form = $("#record-reply"), file = $("#email-file").files[0];
       if (!file?.name.toLowerCase().endsWith(".eml") || file.size > 375000) return notify("יש לבחור קובץ EML עד 375 ק״ב.");
@@ -800,6 +911,8 @@ document.addEventListener("submit", async (ev) => {
         const result = await api("grants", { ...values, minutes: Number(values.minutes) });
         await refresh();
         show(`<div class="stack"><h2>הרשאה לקריאה · ${scopes[values.category]}</h2>
+         <p>תוקף ההרשאה בדקות · ${Number(values.minutes)}</p>
+         <code dir="ltr">GET ${esc(result.endpoint)}<br>Authorization: Bearer …</code>
          <p>הקוד יוצג פעם אחת. יש להעביר אותו ישירות למאגר הסודות של הסוכן.</p>
          <input aria-label="קוד גישה חד־פעמי להצגה" readonly dir="ltr" value="${esc(result.token)}"></div>`);
         break;
@@ -868,10 +981,12 @@ setInterval(async () => {
     if (current !== state || panel !== $("#connection-status") || !next) return;
     if (next.challenge && state.cloud.challenge && next.challenge_until === state.cloud.challenge_until) return;
     if (JSON.stringify(state.cloud) !== JSON.stringify(next)) {
-      if (next.worker?.checked !== current.cloud.worker?.checked) {
+      if (next.worker?.checked !== current.cloud.worker?.checked || next.latest_alert !== current.cloud.latest_alert) {
         const updated = await api("home");
         if (current !== state || panel !== $("#connection-status")) return;
         state = updated;
+        updateBadge();
+        if (location.hash === "#alerts" && !dialog.open) alerts();
         if ($(".weekbar") && !dialog.open) week();
         if (location.hash === "#services" && !dialog.open) services();
         const selectedTicket = $("#draft")?.dataset.id;
