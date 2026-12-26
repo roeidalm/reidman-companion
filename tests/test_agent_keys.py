@@ -90,6 +90,31 @@ class KeyHandoff(unittest.TestCase):
         self.assertEqual(self.status(second), 401)
         self.assertEqual(self.status(recovered), 200)
 
+    def test_explicit_second_grant_set_does_not_expand_existing_keys(self):
+        self.step("adopt")
+        old = self.step("rotate")["keys"]
+        self.assertEqual(old.keys(), agent_keys.AREAS.keys())
+        grants = {
+            a: self.web.post(
+                "/api/grants", json=dict(label="Sample / " + a, category=a, minutes=1440)
+            ).json()["token"]
+            for a in agent_keys.RECORDS
+        }
+        extra = {a: h[:24] for a, h in hashes(grants).items()}
+        original = self.ids
+        self.ids = extra
+        self.step("adopt", grants)
+        self.ids = {**original, **extra}
+        rotated = self.step("rotate", {**old, **grants})["keys"]
+        self.assertEqual(rotated.keys(), grants.keys())
+        self.step("confirm", {**old, **rotated})
+        self.clock.return_value += agent_keys.LIFETIME + 1
+        new = self.step("rotate", {**old, **rotated})["keys"]
+        self.assertEqual(new.keys(), agent_keys.SCOPES.keys())
+        for area in grants:
+            self.assertEqual(self.status(new, area), 200)
+            self.assertEqual(self.status(new, "schedule", area), 403)
+
     def test_retries_before_and_after_install(self):
         self.step("adopt")
         orphan = self.step("rotate")["keys"]

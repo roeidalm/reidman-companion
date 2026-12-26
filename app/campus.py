@@ -460,7 +460,15 @@ def scan(browser, session, full):
             from . import tickets
 
             result["_inbox"] = tickets.inbox(page, wanted)
-        return snapshot(page), rows, issues + exam_issues, today, through, result
+        saved = snapshot(page)
+        if session.get("_records"):
+            from . import records
+
+            try:
+                result["_records"] = records.collect(page)
+            except Exception:
+                result["_records"] = {}
+        return saved, rows, issues + exam_issues, today, through, result
     except SignInRequired:
         raise
     except Exception:

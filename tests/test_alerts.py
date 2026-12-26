@@ -11,7 +11,7 @@ import jwt
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
-from app import cloud, push, store, tickets
+from app import cloud, push, records, store, tickets
 from app.main import app
 
 ORIGIN = "https://companion.invalid"
@@ -46,6 +46,72 @@ class Updates(unittest.TestCase):
             invite = store.grant(db, uid, "invite", 600)
         self.assertTrue(c.post("/api/login", json={"code": invite}).is_success)
         return c, uid
+
+    def test_personal_views_are_scoped_sealed_and_removed_on_disconnect(self):
+        values = {
+            "grades": records.extract(
+                "grades", {"collapsedCourses": {"clientData": [{"krs_shm": "PrivateGrade", "moed_1_zin": 0}]}}
+            ),
+            "messages": records.extract(
+                "messages",
+                {
+                    "messages": [
+                        {
+                            "title": "PrivateTitle",
+                            "date": "2030-01-02T10:00:00",
+                            "body": "<p>PrivateMessage</p>",
+                        }
+                    ]
+                },
+            ),
+            "documents": records.extract(
+                "documents", {"letters": [{"shm": "PrivateForm", "snl": "Example"}]}
+            ),
+        }
+        with store.db() as db:
+            cloud.save(db, self.uid, "portal", {})
+            cloud.report(db, self.uid, "portal", "ok")
+            cloud.record_updates(db, self.uid, values)
+            for row in db.execute("SELECT data FROM integration WHERE data IS NOT NULL"):
+                self.assertNotIn(b"Private", row[0])
+        self.assertNotIn("Private", self.a.get("/api/home").text)
+        tokens = {
+            area: self.a.post("/api/grants", json={"category": area}).json()["token"]
+            for area in [*values, "all"]
+        }
+        for area in values:
+            request = "/api/records/" + area
+            view = self.a.get(request)
+            self.assertEqual(view.headers["cache-control"], "no-store")
+            self.assertEqual(view.json()["status"], "ok")
+            self.assertEqual(view.json()[area], values[area]["rows"])
+            self.assertEqual(self.b.get(request).json()["count"], 0)
+            for scope, token in tokens.items():
+                auth = {"authorization": "Bearer " + token}
+                self.assertEqual(self.a.get(request, headers=auth).status_code, 403)
+                response = self.a.get("/api/agent/" + area, headers=auth)
+                if area == scope:
+                    self.assertEqual(response.json(), view.json())
+                    self.assertEqual(self.a.get("/api/agent/schedule", headers=auth).status_code, 403)
+                else:
+                    self.assertEqual(response.status_code, 403)
+        with store.db() as db:
+            cloud.record_updates(db, self.uid, dict(values, messages=None))
+        failed = self.a.get("/api/records/messages").json()
+        self.assertTrue(failed["partial"])
+        self.assertEqual(failed["status"], "error")
+        self.assertEqual(failed["messages"][0]["body"], "PrivateMessage")
+        self.assertEqual(self.a.get("/api/records/grades").json()["status"], "ok")
+        self.assertTrue(self.a.delete("/api/calendar/link/portal").is_success)
+        for area in values:
+            self.assertEqual(self.a.get("/api/records/" + area).json()["status"], "unavailable")
+            self.assertNotIn(
+                "Private",
+                self.a.get("/api/agent/" + area, headers={"authorization": "Bearer " + tokens[area]}).text,
+            )
+        with store.db() as db:
+            for area in values:
+                self.assertIsNone(cloud.read(db, self.uid, area))
 
     def test_legacy_group_label_is_suppressed_until_a_row_is_verified(self):
         for item, expected in [({"name": "Group"}, ""), ({"row_name": "Same row"}, "Same row")]:

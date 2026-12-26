@@ -14,6 +14,8 @@ AREAS = {
     "tickets": "tickets",
     "health": "health",
 }
+RECORDS = {"grades": "grades", "messages": "messages", "documents": "documents"}
+SCOPES = {**AREAS, **RECORDS}
 LIFETIME = 86400
 RENEW_BEFORE = 3600
 OVERLAP = 90
@@ -22,7 +24,8 @@ OVERLAP = 90
 def adopt(db, client, ids, digests, now):
     # Preserve the identifier already displayed to the owner. A label is not proof of a link.
     owners = set()
-    for area, category in AREAS.items():
+    for area in ids:
+        category = SCOPES[area]
         key = digests.get(area)
         if not key or key[:24] != ids[area]:
             raise ValueError
@@ -52,10 +55,10 @@ def handoff(db, operation, data):
         not cloud.enabled()
         or operation not in ("adopt", "rotate", "confirm")
         or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,23}", client)
-        or ids.keys() != AREAS.keys()
-        or len(set(ids.values())) != len(AREAS)
+        or ids.keys() not in (AREAS.keys(), RECORDS.keys(), SCOPES.keys())
+        or len(set(ids.values())) != len(ids)
         or not all(re.fullmatch("[a-f0-9]{24}", v) for v in ids.values())
-        or not digests.keys() <= AREAS.keys()
+        or not digests.keys() <= ids.keys()
         or not all(re.fullmatch("[a-f0-9]{64}", v) for v in digests.values())
     ):
         raise ValueError
@@ -67,7 +70,8 @@ def handoff(db, operation, data):
 
     result = {"keys": {}, "revoked": [], "pending": []}
     owners = set()
-    for area, category in AREAS.items():
+    for area in ids:
+        category = SCOPES[area]
         row = db.execute(
             """SELECT c.* FROM agent_connection c JOIN account a ON a.id=c.account
             JOIN sync_profile p ON p.account=c.account

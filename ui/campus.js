@@ -386,6 +386,52 @@ function courseDirectory() {
     ${c?.preview_failed ? '<small>חלק מדפי הבחנים לא היו זמינים בבדיקה האחרונה.</small>' : ""}
     <div class="list">${cards}</div></section>`;
 }
+const recordAreas = {
+  grades: ["הציונים שלי", "ציונים ופירוט לפי קורס", "grades"],
+  messages: ["הודעות אישיות", "הודעות מהפורטל", "messages"],
+  documents: ["מסמכים ואישורים", "טפסים זמינים והפקה בפורטל", "ishurim"],
+};
+function recordPanel() {
+  if (!state.cloud?.portal || state.demo) return "";
+  return `<section class="panel stack"><h2>המידע האישי שלי</h2>
+    <div class="list">${Object.entries(recordAreas).map(([key, [name, description]]) =>
+      `<button type="button" data-action="records" data-area="${key}">
+      <span><strong>${name}</strong><small>${description}</small></span>
+      <span aria-hidden="true">←</span></button>`).join("")}</div>
+    <small>הנתונים מופיעים רק בפתיחת המסך. קריאה כאן אינה מפיקה מסמך או שולחת בקשה.</small></section>`;
+}
+function recordRow(area, item) {
+  if (area === "grades") {
+    const label = [item.year, item.semester && "סמסטר " + item.semester].filter(Boolean).join(" · ");
+    return `<article class="record"><div class="between"><strong>${esc(item.course)}</strong>
+      <span class="tag">${esc(item.grade ?? "טרם נקבע ציון")}</span></div>
+      <small>${esc(label)}</small>${item.components?.length ? `<details>
+        <summary>פירוט מטלות (${item.components.length})</summary>
+        <ul>${item.components.map(x => `<li>${esc(x.name)} · ${esc(x.grade ?? "טרם נקבע ציון")}</li>`).join("")}</ul></details>` : ""}</article>`;
+  }
+  if (area === "messages") return `<details class="record"><summary><strong>${esc(item.title || "ללא נושא")}</strong>
+      <small>${israelTime(item.date)}</small></summary>
+      <p dir="auto" class="record-text">${esc(item.restricted ? "תוכן הודעת הזדהות זמין בפורטל בלבד." : item.body || "אין תוכן טקסטואלי. אפשר לפתוח את ההודעה בפורטל.")}</p></details>`;
+  return `<div class="record"><strong>${esc(item.name)}</strong><small>${esc(item.year)}</small></div>`;
+}
+async function viewRecords(area) {
+  if (!Object.hasOwn(recordAreas, area)) return;
+  const [name, , path] = recordAreas[area];
+  const session = state;
+  const data = await api("records/" + area);
+  if (state !== session || location.hash !== "#services" || dialog.open) return;
+  const rows = data[area];
+  const status = !data.checked ? "עדיין אין מידע זמין מהפורטל." :
+    data.status !== "ok" ? "הנתונים אינם עדכניים. מוצג העותק האחרון שנשמר." :
+    !rows.length ? "לא נמצאו פריטים להצגה." : "";
+  show(`<section class="stack"><h2>${name}</h2>
+    ${data.checked ? `<small>עדכון אחרון ב־${israelTime(data.checked)} · ${data.count} פריטים</small>` : ""}
+    ${status ? `<p role="status">${status}</p>` : ""}
+    ${area === "documents" ? "<p>בחרו את הטופס המתאים במסך האישורים בפורטל כדי להפיק אותו. מסמכי הזדהות נשארים שם.</p>" : ""}
+    <div>${rows.map(item => recordRow(area, item)).join("")}</div>
+    ${external(area === "documents" ? "מעבר להפקה בפורטל" : "פתיחה בפורטל", "https://students.reidman.co.il/Portals/student/" + path)}
+  </section>`);
+}
 function services() {
   const student = "https://students.reidman.co.il/Portals/student/";
   const groups = [
@@ -420,6 +466,7 @@ function services() {
     ],
   ];
   main.innerHTML = `<h1>שירותי המכללה</h1><p>הקישורים נפתחים באתרים הרשמיים. ייתכן שתידרש שם כניסה נוספת.</p>
+ ${recordPanel()}
  ${courseDirectory()}
  <div class="grid">${groups.map(([name, ...links]) => `<section class="panel"><h2>${name}</h2><div class="list">${links.join("")}</div></section>`).join("")}</div>
  <section class="panel stack"><h2>דרך מערכות המכללה</h2><p>לתשלומים, הצהרות ועדכון פרטים יש להיכנס לפורטל. משובים, קרן שכר לימוד, שאלות ותשובות ו־WhatsApp זמינים מתפריט האפליקציה. אם Moodle מבקש הזדהות אפשר לנסות להיכנס דרך ״השיעורים שלי״ בפורטל.</p></section>`;
@@ -483,10 +530,12 @@ function connections() {
 }
 const scopes = { all: "כל הלוח", lesson: "שיעורים בלבד", exam: "מבחנים בלבד", deadline: "הגשות בלבד",
   changes:"שינויים וביטולים בלוח", courses:"קורסים ופעילויות ללא מועד",
-  tickets:"מצב פניות ומספר עדכונים", health:"תקינות החיבורים וזמני הסנכרון" };
+  tickets:"מצב פניות ומספר עדכונים", health:"תקינות החיבורים וזמני הסנכרון",
+  grades:"ציונים אישיים", messages:"הודעות אישיות ותוכנן", documents:"קטלוג מסמכים ואישורים" };
 function agentSettings() {
   return `<section class="panel stack"><h2>סוכנים אישיים</h2>
     <p>כל הרשאה מאפשרת קריאה של תחום אחד מהמידע שנשמר בסנכרון האחרון. הרשאות לוח כוללות שמות ומועדים. הרשאת קורסים כוללת שמות קורסים ופעילויות. המיקום, תוכן הפניות ופרטי הכניסה נשארים חסויים.</p>
+    <small>גישה לציונים, לתוכן הודעות אישיות או לרשימת הטפסים מחייבת הרשאה נפרדת לכל תחום. פרטי הזדהות אינם משותפים.</small>
     <form id="grant" class="stack"><label>שם הסוכן<input name="label" maxlength="40" required autocomplete="off"></label>
     <label>מה הסוכן יוכל לקרוא<select name="category">${Object.entries(scopes).map(([key, label]) =>
         `<option value="${key}">${label}</option>`).join("")}</select></label>
@@ -640,6 +689,7 @@ function localTime(day, clock) {
 }
 async function handleButton(b) {
   const d = b.dataset;
+  if (d.action === "records") return viewRecords(d.area);
   if (d.day) {
     selected = d.day;
     week();

@@ -384,6 +384,14 @@ class BrowserPortal(unittest.TestCase):
                 path = route.request.url.removeprefix("https://example.invalid/")
                 if path in ("", "campus.js", "campus.css"):
                     route.fulfill(path=Path("ui") / (path or "index.html"))
+                elif path.startswith("api/records/"):
+                    area = path.split("/")[-1]
+                    row = {
+                        "grades": dict(course="ExampleCourse", year="Test", grade="0", components=[]),
+                        "documents": dict(name="StudyForm", year="Test"),
+                        "messages": dict(title="Message", date=100, body="<img src=bad> Test"),
+                    }[area]
+                    route.fulfill(json=dict(count=1, checked=100, status="ok", **{area: [row]}))
                 elif path == "api/home":
                     route.fulfill(json=home)
                 elif path == "api/alerts/read":
@@ -466,6 +474,22 @@ class BrowserPortal(unittest.TestCase):
             self.assertEqual(page.evaluate("window.mockPushCount"), 1)
             self.assertFalse(devices)
             page.locator('nav a[href="#services"]').click()
+            for area in ("grades", "documents", "messages"):
+                page.locator('[data-area="' + area + '"]').click()
+                page.locator("dialog .record").wait_for()
+                if area == "messages":
+                    page.locator("dialog summary").click()
+                    self.assertEqual(page.locator(".record-text").inner_text(), "<img src=bad> Test")
+                    self.assertEqual(page.locator("dialog img").count(), 0)
+                if area == "grades":
+                    self.assertEqual(page.locator("dialog .tag").inner_text(), "0")
+                self.assertTrue(
+                    page.evaluate(
+                        "document.querySelector('dialog').scrollWidth<=document.querySelector('dialog').clientWidth"
+                    )
+                )
+                page.locator(".close").click()
+                page.locator("dialog .record").wait_for(state="detached")
             page.get_by_text("Unresolved", exact=True).wait_for()
             page.locator(".directory summary").click()
             page.get_by_text("Question <mark>test</mark>", exact=False).wait_for()

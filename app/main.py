@@ -359,7 +359,19 @@ def discard(draft_id: str, who=Depends(user), conn=Depends(connection)):
 
 class AgentGrant(Payload):
     label: str = Field(default="", max_length=40)
-    category: Literal["all", "lesson", "exam", "deadline", "changes", "courses", "tickets", "health"] = "all"
+    category: Literal[
+        "all",
+        "lesson",
+        "exam",
+        "deadline",
+        "changes",
+        "courses",
+        "tickets",
+        "health",
+        "grades",
+        "messages",
+        "documents",
+    ] = "all"
     minutes: Literal[15, 60, 1440] = 60
 
 
@@ -478,7 +490,7 @@ def schedule(
 
 @app.get("/api/agent/{resource}")
 def agent_view(
-    resource: Literal["changes", "courses", "tickets", "health"],
+    resource: Literal["changes", "courses", "tickets", "health", "grades", "messages", "documents"],
     who=Depends(agent),
     conn=Depends(connection),
     limit: int = Query(default=100, ge=1, le=100),
@@ -486,6 +498,10 @@ def agent_view(
     if resource != who["scope"]:
         raise HTTPException(403)
     uid = who["id"]
+    if resource in ("grades", "messages", "documents"):
+        if not cloud.profile(conn, uid):
+            raise HTTPException(403)
+        return cloud.record_view(conn, uid, resource, limit)
     result = dict(scope=resource, live=False, timezone="Asia/Jerusalem")
     rows = []
     if resource == "changes":
@@ -595,6 +611,11 @@ def owner(who=Depends(user), conn=Depends(connection)):
     if not cloud.profile(conn, who["id"]) or not secure():
         raise HTTPException(403)
     return who["id"]
+
+
+@app.get("/api/records/{area}")
+def records(area: Literal["grades", "messages", "documents"], uid=Depends(owner), conn=Depends(connection)):
+    return cloud.record_view(conn, uid, area, 500)
 
 
 class ReadAlerts(Payload):
@@ -829,7 +850,10 @@ def unlink(name: Literal["google", "moodle", "portal"], uid=Depends(owner), conn
         if name == "google":
             conn.execute("DELETE FROM consent WHERE account=?", (uid,))
         if name == "portal":
-            conn.execute("DELETE FROM integration WHERE account=? AND name IN ('courses','inbox')", (uid,))
+            conn.execute(
+                "DELETE FROM integration WHERE account=? AND name IN ('courses','inbox','grades','messages','documents')",
+                (uid,),
+            )
             conn.execute("DELETE FROM portal_request WHERE account=?", (uid,))
             with cloud.CHALLENGE_LOCK:
                 cloud.RETRY.discard(uid)

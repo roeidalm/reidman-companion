@@ -562,6 +562,50 @@ def submit_code(uid, code):
         q.put_nowait(code)
 
 
+def record_updates(conn, uid, results):
+    from .records import VIEWS
+
+    for name in VIEWS:
+        value = results.get(name)
+        if value is None:
+            report(conn, uid, name, "error", 1)
+        else:
+            save(conn, uid, name, value)
+            report(conn, uid, name, "ok")
+
+
+def record_view(conn, uid, name, limit):
+    from .records import VIEWS
+
+    if name not in VIEWS:
+        raise ValueError
+    row = conn.execute(
+        """SELECT r.status,p.status AS portal FROM integration r
+        JOIN integration p ON p.account=r.account AND p.name='portal'
+        WHERE r.account=? AND r.name=?""",
+        (uid, name),
+    ).fetchone()
+    value = (read(conn, uid, name) if row else None) or {}
+    checked = value.get("checked")
+    values = value.get("rows", [])
+    status = row["status"] if row else "unavailable"
+    if status == "ok" and (
+        not checked or store.now() - checked > PORTAL_INTERVAL + 180 or row["portal"] not in ("ok", "review")
+    ):
+        status = "stale"
+    return dict(
+        scope=name,
+        live=False,
+        timezone="Asia/Jerusalem",
+        checked=checked,
+        status=status,
+        count=len(values),
+        omitted=value.get("omitted", 0),
+        partial=status != "ok" or len(values) > limit or bool(value.get("omitted")),
+        **{name: values[:limit]},
+    )
+
+
 def run_portal(conn, uid, data):
     from playwright.sync_api import sync_playwright
 
@@ -587,7 +631,7 @@ def run_portal(conn, uid, data):
         browser = campus.browser(engine)
         try:
             try:
-                scan = campus.scan(browser, dict(data, _tracking=wanted) if wanted else data, full)
+                scan = campus.scan(browser, dict(data, _records=True, _tracking=wanted), full)
             except campus.SignInRequired as exc:
                 if isinstance(exc, campus.InactivityNotice):
                     print("Portal displayed an inactivity notice.", flush=True)
@@ -615,7 +659,7 @@ def run_portal(conn, uid, data):
                 finally:
                     page.context.close()
                 full = True
-                scan = campus.scan(browser, dict(data, _tracking=wanted) if wanted else data, full)
+                scan = campus.scan(browser, dict(data, _records=True, _tracking=wanted), full)
         finally:
             browser.close()
     saved, rows, issues, today, through, stats = scan
@@ -646,6 +690,8 @@ def run_portal(conn, uid, data):
             "error" if stats.get("course_failed") else "review" if stats["course_issues"] else "ok",
             stats["course_issues"],
         )
+    if "_records" in stats:
+        record_updates(conn, uid, stats.pop("_records"))
     incoming = stats.pop("_inbox", None)
     if incoming is not None:
         records, failures = incoming

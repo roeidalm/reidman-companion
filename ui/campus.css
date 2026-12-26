@@ -441,6 +441,20 @@ dialog {
   color: var(--ink);
   max-height: 90dvh;
 }
+.record {
+  padding-block: 14px;
+  border-block-start: 1px solid var(--rule);
+  overflow-wrap: anywhere;
+}
+.record summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+.record-text {
+  white-space: pre-wrap;
+  line-height: 1.65;
+  unicode-bidi: plaintext;
+}
 dialog::backdrop {
   background: #102e2d70;
 }
