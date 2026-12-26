@@ -17,7 +17,7 @@ from queue import Empty, Queue
 import jwt
 from cryptography.fernet import Fernet
 
-from . import academic, campus, ingest, store, sync, tickets
+from . import academic, campus, course_links, ingest, store, sync, tickets
 from .scheduling import Scheduler, account_lock
 
 SCHEMA = (
@@ -173,10 +173,7 @@ def status(conn, uid, *, directory=None, missing=None):
         if directory is not None:
             directory.extend(data.get("directory", []))
         if missing is not None:
-            missing.extend(
-                dict(position=item["position"], name=item.get("row_name", ""))
-                for item in data.get("missing_links", [])
-            )
+            missing.extend(course_links.public(item) for item in data.get("missing_links", []))
         rows["coverage"] = data.get("coverage", {})
         portal = rows["portal"]
         portal["last_success"] = rows["coverage"].get("last_success")
@@ -623,7 +620,7 @@ def run_portal(conn, uid, data):
     incomplete = coverage.get("gap", 0) > 0 and (
         "directory" not in data
         or "missing_courses" not in coverage
-        or any("row_name" not in item for item in data.get("missing_links", []))
+        or any("catalog_status" not in item for item in data.get("missing_links", []))
     )
     full = retry or incomplete or started - data.get("last_full", 0) >= 6 * 3600
     wanted = tickets.targets(conn, uid)

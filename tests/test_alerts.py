@@ -113,6 +113,25 @@ class Updates(unittest.TestCase):
             for area in values:
                 self.assertIsNone(cloud.read(db, self.uid, area))
 
+    def test_portal_only_registration_without_invented_moodle_count(self):
+        from app import course_links
+
+        registration = dict(krs_shm="Sample", krs_snl="תשצא", krs_mis="12345", krs_mis_kvuza="012345-3")
+        self.assertFalse(course_links.matching_row("Other", "012345-3", [registration]))
+        self.assertFalse(course_links.matching_row("Sample", "012345-3", [registration, registration]))
+        ref = course_links.matching_row("Sample", "012345-3", [registration])
+        self.assertTrue(course_links.matches("Example (תשצא_12345_3)", ref))
+        link = dict(position=2, row_name="Sample", catalog_status="no_match", **ref)
+        with store.db() as db:
+            cloud.save(db, self.uid, "portal", dict(missing_links=[link]))
+        self.assertEqual(self.a.get("/api/home").json()["missing_links"][0]["group"], "3")
+        token = self.a.post("/api/grants", json=dict(category="courses")).json()["token"]
+        data = self.a.get("/api/agent/courses", headers={"authorization": "Bearer " + token}).json()
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["courses"][0]["source"], "portal")
+        self.assertIsNone(data["courses"][0]["deadlines"])
+        self.assertFalse(data["courses"][0]["moodle_available"])
+
     def test_legacy_group_label_is_suppressed_until_a_row_is_verified(self):
         for item, expected in [({"name": "Group"}, ""), ({"row_name": "Same row"}, "Same row")]:
             with store.db() as db:

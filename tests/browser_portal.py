@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 from playwright.sync_api import sync_playwright
 
-from app import campus, desk, store, tickets
+from app import campus, course_links, desk, store, tickets
 from app.topics import TOPICS
 
 
@@ -182,6 +182,57 @@ class BrowserPortal(unittest.TestCase):
             self.assertEqual(stats["scorm_undated"], 1)
             self.assertEqual(courses["12"][2]["undated"], 2)
             self.assertNotIn("_preview", str(courses))
+            browser.close()
+
+    def test_catalog_matches_year_course_and_group_before_reading(self):
+        with sync_playwright() as engine:
+            browser = campus.browser(engine)
+            page = campus.fresh(browser, {})
+            ref = dict(code="012345", group="3", year="תשצא")
+            visits = []
+            form = '<form method="get" action="/course/search.php"><input name="q"></form>'
+            title = "Example (תשצא_ש_12345_3)"
+            other = '<a href="/course/view.php?id=7">Example (תשצא_12345_30)</a><a href="/course/view.php?id=8">Example (תשצ_12345_3)</a>'
+            link = '<a href="/course/view.php?id=9">' + title + "</a>"
+
+            def respond(route):
+                url = route.request.url.removeprefix(campus.MOODLE)
+                visits.append(url)
+                if url == "/my/":
+                    html = form
+                elif url == "/course/search.php?q=12345_3":
+                    html = form + '<main id="region-main">' + results + "</main>"
+                elif url == "/course/view.php?id=9":
+                    if restricted:
+                        # Playwright routes only the first request in a redirect chain.
+                        html = """<script>history.replaceState(null,"","/enrol/index.php?id=9")</script>
+                            <button>Enrol</button>"""
+                    else:
+                        html = '<main class="course-content"><h1>' + heading + "</h1></main>"
+                else:
+                    return route.abort()
+                route.fulfill(body=html, content_type="text/html; charset=utf-8")
+
+            page.context.route("**/*", respond)
+            page.goto(campus.MOODLE + "/my/")
+            courses = {}
+            results = other
+            self.assertEqual(course_links.resolve(page, ref, courses), "no_match")
+            results = other + link + link.replace("id=9", "id=11")
+            self.assertEqual(course_links.resolve(page, ref, courses), "ambiguous")
+            self.assertFalse(any("view.php" in x for x in visits))
+            results = other + link
+            restricted = True
+            self.assertEqual(course_links.resolve(page, ref, courses), "needs_access")
+            restricted = False
+            page.goto(campus.MOODLE + "/my/")
+            heading = "Different (תשצא_12345_2)"
+            self.assertEqual(course_links.resolve(page, ref, courses), "unverified")
+            self.assertFalse(courses)
+            heading = title
+            page.goto(campus.MOODLE + "/my/")
+            self.assertEqual(course_links.reconcile(page, [ref], courses), [])
+            self.assertEqual(list(courses), ["9"])
             browser.close()
 
     def test_course_gap_reads_each_destination_once(self):

@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from . import cloud, ingest, mail, push, scheduling, store, tickets
+from . import cloud, course_links, ingest, mail, push, scheduling, store, tickets
 from .calendar import snapshot
 from .topics import TOPICS, valid_topic
 
@@ -540,10 +540,7 @@ def agent_view(
             ]
         else:
             data = cloud.read(conn, uid, "portal") or {}
-            result["missing_courses"] = [
-                {"position": link["position"], "name": link.get("row_name", "")}
-                for link in data.get("missing_links", [])
-            ]
+            result["missing_courses"] = [course_links.public(link) for link in data.get("missing_links", [])]
             result["coverage"] = {
                 k: v
                 for k, v in data.get("coverage", {}).items()
@@ -556,6 +553,8 @@ def agent_view(
                     "quiz_checked",
                     "preview_failed",
                     "missing_courses",
+                    "catalog_recovered",
+                    "portal_only",
                 )
             }
             for entry in data.get("directory", []):
@@ -564,6 +563,9 @@ def agent_view(
                     {k: a.get(k) for k in ("kind", "title", "checked")} for a in entry.get("activities", [])
                 ]
                 rows.append(course)
+            for item in result["missing_courses"]:
+                if item.get("source") == "portal":
+                    rows.append(dict(item, deadlines=None, undated=None, activities=[]))
     return {**result, "count": len(rows), resource: rows[:limit]}
 
 

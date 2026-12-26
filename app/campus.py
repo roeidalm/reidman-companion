@@ -341,7 +341,9 @@ def course_row_name(button):
     return name if not re.search(r"@|://|\d{7}", name) else ""
 
 
-def linked_courses(page, links, count, courses, missing_links):
+def linked_courses(page, links, count, courses, missing_links, registrations=()):
+    from . import course_links
+
     """Resolve a discrepancy through the portal's own Moodle navigation buttons."""
     from playwright.sync_api import Error
     from playwright.sync_api import TimeoutError as BrowserTimeout
@@ -368,7 +370,12 @@ def linked_courses(page, links, count, courses, missing_links):
             outcome = read_course(tab, courses)
             results[outcome] += 1
             if outcome == "missing":
-                missing_links.append(dict(position=i + 1, row_name=course_row_name(button)))
+                title = course_row_name(button)
+                missing_links.append(
+                    dict(
+                        position=i + 1, row_name=title, **course_links.identity(button, title, registrations)
+                    )
+                )
             if outcome in ("unknown", "login"):
                 break
         except Error:
@@ -379,26 +386,49 @@ def linked_courses(page, links, count, courses, missing_links):
     return results
 
 
-def moodle(page):
+def moodle(page, *, recheck=False):
+    from . import course_links
+
     connect = page.get_by_role("button", name="moodle", exact=True)
-    open_portal(page, "courses", connect)
+    responses = []
+
+    def posted(reply):
+        if reply.url.partition("?")[0] == PORTAL + "/Portals/api/StudentCourses/Data" and reply.ok:
+            responses.append(reply)
+
+    page.on("response", posted)
     links = page.locator("button:visible").filter(has_text="לאתר moodle")
-    links.first.wait_for()
+    try:
+        open_portal(page, "courses", connect)
+        links.first.wait_for()
+    finally:
+        page.remove_listener("response", posted)
+    registrations = []
+    if len(responses) == 1:
+        try:
+            posted_rows = responses[0].json()["courses"]["clientData"]
+            if isinstance(posted_rows, list):
+                registrations = posted_rows
+        except Exception:
+            pass
     linked = links.count()
     with page.expect_popup(timeout=18000) as popup:
         connect.click()
     home = popup.value
-    home.wait_for_url(MOODLE + "/my/**", timeout=22000)
+    home.wait_for_url(MOODLE + "/my/**", wait_until="domcontentloaded", timeout=22000)
     ids, metrics = enrolled_courses(home, linked)
-    home.close()
     courses = {}
     outcomes = Counter()
     missing_links = []
     # Read the courses directly from the portal when the dashboard is missing
     # links. Skip a second fetch of every course already read through a popup.
-    if len(ids) < linked <= 15:
-        outcomes = linked_courses(page, links, linked, courses, missing_links)
+    if (len(ids) < linked or recheck) and linked <= 15:
+        outcomes = linked_courses(page, links, linked, courses, missing_links, registrations)
     direct = len(courses)
+    before = len(missing_links)
+    missing_links = course_links.reconcile(home, missing_links, courses)
+    recovered = before - len(missing_links)
+    home.close()
     course = page.context.new_page()
     for cid in ids:
         if cid in courses:
@@ -410,7 +440,9 @@ def moodle(page):
     details = review_undated(course, courses)
     missing_dashboard = len(set(ids) - courses.keys())
     unresolved = (
-        max(0, linked - direct - outcomes["duplicate"]) if outcomes else max(0, linked - len(courses))
+        max(0, linked - direct - outcomes["duplicate"] - recovered)
+        if outcomes
+        else max(0, linked - len(courses))
     )
     gap = max(unresolved, missing_dashboard)
     rows = [row for items, _, _ in courses.values() for row in items]
@@ -424,6 +456,8 @@ def moodle(page):
             **details,
             missing_links=missing_links,
             missing_courses=len(missing_links),
+            catalog_recovered=recovered,
+            portal_only=sum("code" in link for link in missing_links),
             courses=len(courses),
             gap=gap,
             directory=directory,
@@ -449,7 +483,10 @@ def scan(browser, session, full):
         rows = classes + exams_list
         if full:
             try:
-                dates, course_issues, metrics = moodle(page)
+                previous = session.get("coverage", {})
+                dates, course_issues, metrics = moodle(
+                    page, recheck=bool(previous.get("missing_courses") or previous.get("catalog_recovered"))
+                )
                 result.update(metrics, deadlines=len(dates), course_issues=course_issues)
                 rows.extend(dates)
             except SignInRequired:

@@ -344,10 +344,23 @@ function draftPanel(id) {
   }
   if ($("#tracking")) $("#tracking").oninput = () => { $("#tracking").dataset.dirty = "yes"; };
 }
+function portalRegistration(link) {
+  const reason = {
+    no_match:"בקטלוג Moodle לא נמצאה התאמה לשנה ולקבוצה שלך.",
+    needs_access:"אתר הקורס נמצא, אך אין כרגע גישה לתוכן שלו.",
+    ambiguous:"נמצאה יותר מהתאמה אחת בקטלוג Moodle.",
+    unverified:"לא ניתן היה לאמת את הקישור בקטלוג Moodle.",
+  }[link.catalog_status] || "הקישור ל־Moodle טרם אומת.";
+  return `<article class="record"><div class="between"><strong>${esc(link.name)}</strong>
+    <span class="tag">מסונכרן מהפורטל</span></div>
+    <small>שנת ${esc(link.year)} · קורס <bdi>${esc(link.code)}</bdi> · קבוצה <bdi>${esc(link.group)}</bdi></small>
+    <p>${reason} מועדי מטלות מ־Moodle עדיין אינם זמינים. הבדיקה תחזור בסריקה המלאה הבאה.</p>
+    ${external("השיעורים שלי בפורטל",portal.replace("/login","/courses"))}</article>`;
+}
 function coverageNote(c) {
   if (!c?.gap) return "";
   if (c.missing_courses && c.missing_courses === c.gap) {
-    return (state.missing_links || []).map(link => `<p class="course-note">בקישור ${Number(link.position)} מתוך
+    return (state.missing_links || []).map(link => link.source==="portal" ? portalRegistration(link) : `<p class="course-note">בקישור ${Number(link.position)} מתוך
       ${external("השיעורים שלי בפורטל",portal.replace("/login","/courses"))}
       התקבלה הודעת ״קורס לא נמצא״ ב־Moodle${link.name ? ` עבור <strong>${esc(link.name)}</strong>` : ""}.
       הקישור ייבדק שוב בסריקה המלאה הבאה.</p>`).join("");
@@ -378,8 +391,8 @@ function courseDirectory() {
       <span aria-hidden="true">↗</span></a>
       ${items ? `<details><summary>פעילויות ללא מועד (${course.activities.length})</summary><ul class="undated-list">${items}</ul></details>` : ""}`;
   }).join("");
-  return `<section class="panel directory"><div class="between"><h2>הקורסים שלי ב־Moodle</h2>
-    <span class="tag">${courses.length} קורסים</span></div>
+  return `<section class="panel directory"><div class="between"><h2>הקורסים שלי</h2>
+    <span class="tag">${courses.length} ב־Moodle${c?.portal_only ? " · " + c.portal_only + " מהפורטל בלבד" : ""}</span></div>
     ${c?.full_checked ? `<small>עודכן ב־${israelTime(c.full_checked)}</small>` : ""}
     ${c?.course_failed ? "<p>הבדיקה האחרונה נכשלה. מוצגת הרשימה הקודמת.</p>" : coverageNote(c)}
     ${c?.undated ? "<p>פעילויות ללא מועד סגירה מפורש ייבדקו שוב לפני הוספה ליומן.</p>" : ""}
