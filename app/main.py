@@ -182,10 +182,13 @@ def home(who=Depends(user), conn=Depends(connection)):
             managed[row["id"]] = "linked" if row["remote"] and not row["pending"] else "pending"
     drafts = tickets.listing(conn, uid)
     grants = conn.execute(
-        """SELECT substr(digest,1,24) AS id,expires,coalesce(label,'') AS label,coalesce(category,'all') AS category
+        """SELECT substr(digest,1,24) AS id,expires,coalesce(label,'') AS label,
+        coalesce(category,'all') AS category,0 AS renewable
         FROM grant_key LEFT JOIN agent_policy USING(digest)
-        WHERE account=? AND kind='schedule:read' AND expires>? ORDER BY expires DESC""",
-        (uid, store.now()),
+        WHERE account=? AND kind='schedule:read' AND expires>?
+        UNION ALL SELECT id,expires,client,category,1 FROM agent_connection
+        WHERE account=? ORDER BY expires DESC, label, category""",
+        (uid, store.now(), uid),
     )
     directory = []
     missing = []
@@ -373,6 +376,8 @@ def allow(payload: AgentGrant, who=Depends(user), conn=Depends(connection)):
 
 @app.delete("/api/grants/{grant_id}")
 def revoke(grant_id: str, who=Depends(user), conn=Depends(connection)):
+    if conn.execute("DELETE FROM agent_connection WHERE account=? AND id=?", (who["id"], grant_id)).rowcount:
+        return {"ok": True}
     if not conn.execute(
         """DELETE FROM grant_key WHERE account=? AND kind='schedule:read'
                           AND substr(digest,1,24)=?""",
@@ -389,6 +394,17 @@ def agent(request: Request, conn=Depends(connection)):
     scheme, _, raw = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not raw:
         raise HTTPException(401)
+    if cloud.enabled():
+        key, now = store.digest(raw), store.now()
+        managed = conn.execute(
+            """SELECT a.id,a.demo,c.category AS scope FROM agent_connection c
+            JOIN account a ON a.id=c.account JOIN sync_profile p ON p.account=c.account
+            WHERE a.active=1 AND a.demo=0 AND
+            ((c.digest=? AND c.expires>?) OR (c.previous=? AND c.previous_until>?))""",
+            (key, now, key, now),
+        ).fetchone()
+        if managed:
+            return managed
     return lookup(conn, raw, "schedule:read")
 
 

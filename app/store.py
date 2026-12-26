@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS ticket_update(
 CREATE TABLE IF NOT EXISTS agent_policy(
  digest TEXT PRIMARY KEY REFERENCES grant_key ON DELETE CASCADE,
  label TEXT NOT NULL, category TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_connection(
+ id TEXT PRIMARY KEY, account TEXT NOT NULL REFERENCES account ON DELETE CASCADE,
+ client TEXT NOT NULL, category TEXT NOT NULL,
+ digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL,
+ previous TEXT UNIQUE, previous_until INTEGER,
+ UNIQUE(account,client,category));
+CREATE TRIGGER IF NOT EXISTS stop_agent_connections AFTER UPDATE OF active ON account
+ WHEN NEW.active=0 BEGIN DELETE FROM agent_connection WHERE account=NEW.id; END;
 CREATE TABLE IF NOT EXISTS event_change(
  seq INTEGER PRIMARY KEY, account TEXT NOT NULL, id TEXT NOT NULL, seen INTEGER NOT NULL,
  action TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL,

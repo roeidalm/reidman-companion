@@ -24,6 +24,8 @@ SCHEMA = (
     sync.SCHEMA
     + academic.SCHEMA
     + """
+CREATE TRIGGER IF NOT EXISTS disconnect_agents AFTER DELETE ON sync_profile
+    BEGIN DELETE FROM agent_connection WHERE account=OLD.account; END;
 CREATE TABLE IF NOT EXISTS integration(
     account TEXT REFERENCES sync_profile ON DELETE CASCADE,
     name TEXT NOT NULL, data BLOB, status TEXT NOT NULL, checked INTEGER, issues INTEGER DEFAULT 0, next_check INTEGER,

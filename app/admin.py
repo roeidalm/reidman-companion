@@ -32,6 +32,7 @@ def main():
                 print("Portal refresh requested")
                 return
             conn.execute("DELETE FROM grant_key WHERE account=?", (uid,))
+            conn.execute("DELETE FROM agent_connection WHERE account=?", (uid,))
             if args.operation == "disable":
                 conn.execute("DELETE FROM push_device WHERE account=?", (uid,))
                 conn.execute("UPDATE account SET active=0 WHERE id=?", (uid,))

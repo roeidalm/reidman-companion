@@ -356,7 +356,7 @@ class BrowserPortal(unittest.TestCase):
                 changes=[change],
                 drafts=[draft, review],
                 topics=TOPICS,
-                grants=[],
+                grants=[dict(id="managed", label="Reader", category="health", renewable=1, expires=300)],
                 calendar_links={},
             )
             cloud["coverage"] = dict(gap=1, missing_courses=1, undated=1)
@@ -532,6 +532,8 @@ class BrowserPortal(unittest.TestCase):
             page.locator("#draft input:disabled").wait_for(state="attached")
             page.locator('nav a[href="#connect"]').click()
             page.get_by_text("בדיקת הפורטל הבאה", exact=False).wait_for()
+            page.get_by_text("חידוש אוטומטי מתעכב", exact=False).wait_for()
+            page.get_by_role("button", name="ביטול גישה וחידוש").wait_for()
             page.locator("#grant input").fill("Sample")
             page.locator("#grant select[name=category]").select_option("courses")
             page.locator("#grant button").click()

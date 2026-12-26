@@ -494,7 +494,8 @@ function agentSettings() {
       <option value="60" selected>שעה</option><option value="1440">יממה</option></select></label>
     <button>יצירת הרשאה לקריאה</button></form>
     <div class="list">${state.grants.map((g) => `<div class="item"><span><b>${esc(g.label || g.id.slice(0, 6))}</b> · ${scopes[g.category]}<br>
-      <small>עד ${israelTime(g.expires)}</small></span><button type="button" class="plain" data-revoke="${g.id}">ביטול</button></div>`).join("") || "אין הרשאות פעילות"}</div></section>`;
+      <small>${g.renewable ? (g.expires*1000 > Date.now() ? "חידוש אוטומטי · המפתח הנוכחי בתוקף עד " : "חידוש אוטומטי מתעכב · תוקף המפתח פג ב־") : "עד "}${israelTime(g.expires)}</small></span>
+      <button type="button" class="plain" data-revoke="${g.id}">${g.renewable ? "ביטול גישה וחידוש" : "ביטול"}</button></div>`).join("") || "אין הרשאות פעילות"}</div></section>`;
 }
 function connect() {
   main.innerHTML = `<h1>חיבורים</h1><p>${calendarNotice()} ההזדהות למכללה מתבצעת באתרים הרשמיים.</p>
